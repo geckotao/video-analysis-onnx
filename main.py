@@ -182,7 +182,7 @@ def read_first_frame(path, max_try=200):
         if cap.isOpened():
             for _ in range(max_try):
                 ret, frame = cap.read()
-                if ret and frame is not None and is_valid_frame(frame):
+                if ret and frame is not None:
                     return frame, 'OpenCV'
                 if not cap.grab(): break
     finally:
@@ -1409,10 +1409,8 @@ class MainWindow(QMainWindow):
                                     
                                     if not preheat_done:
                                         if frame_idx <= preheat_target: continue
-                                        if is_valid_frame(arr):
-                                            preheat_done = True
-                                            self.log_message(f"[ReadThread] PyAV 预热完成 @ Frame {frame_idx}")
-                                        else: continue
+                                        preheat_done = True
+                                        self.log_message(f"[ReadThread] PyAV 预热完成 @ Frame {frame_idx}")
                                         
                                     if (frame_idx - 1) % skip_frames == 0:
                                         self.current_frame = frame_idx
@@ -1454,10 +1452,8 @@ class MainWindow(QMainWindow):
                                 
                                 frame_idx += 1
                                 if not preheat_done:
-                                    if is_valid_frame(frame):
-                                        preheat_done = True
-                                        self.log_message(f"[ReadThread] OpenCV 预热完成 @ Frame {frame_idx}")
-                                    else: continue
+                                    preheat_done = True
+                                    self.log_message(f"[ReadThread] OpenCV 预热完成 @ Frame {frame_idx}")
                                     
                                 if (frame_idx - 1) % skip_frames == 0:
                                     self.current_frame = frame_idx
