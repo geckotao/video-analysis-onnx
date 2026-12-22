@@ -26,3 +26,27 @@ CUDA加速版源码：https://github.com/geckotao/video-analysis/
 环境：python 3.11+
 依赖：onnxruntime-directml opencv-python pyside6  numpy av
 
+<pre>
+模型获取
+到Ultralytics下载yolo的pt格式模型
+标准 Ultralytics 导出默认不带 NMS，转换模型必须带上nms=True  参数
+模型输入形状：['batch', 3, 'height', 'width'] | 输出形状：['batch',  'num_detections', 6]
+# 安装 ultralytics
+pip install ultralytics onnx onnxsim
+转换参考源码:
+# convert_yolo26_to_onnx.py
+from ultralytics import YOLO
+# 1. 加载您的模型
+model = YOLO('yolo26x.pt')
+# 2. 导出为 ONNX (关键参数已标注)
+model.export(
+    format='onnx',
+    imgsz=640,          
+    dynamic=True,       # 必须开启，以支持  batch_size批量推理
+    simplify=True,      # 优化算子，极大提高 DirectML (GPU) 的兼容性和速度
+    opset=12,           # 推荐 12 或 17，对 DirectML 最友好
+    nms=True            # 【核心关键】：强制在 ONNX 图中嵌入 NMS，输出变为 [1, num_detections, 6]
+)
+print("导出成功！生成了 yolo26x.onnx")
+
+</pre>  
