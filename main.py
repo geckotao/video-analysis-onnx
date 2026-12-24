@@ -874,8 +874,8 @@ class MainWindow(QMainWindow):
             config['Settings'] = {
                 'model_path': './models/yolo26x.onnx', 'nms_iou_threshold': str(NMS_IOU_THRESHOLD_DEFAULT),
                 'inference_size': str(INFERENCE_SIZE_DEFAULT), 'batch_size': '1',
-                'track_iou_threshold': str(TRACK_IOU_THRESHOLD_DEFAULT), 'movement_iou_threshold': '0.6',
-                'movement_relative_threshold': '0.02', 'movement_consecutive_frames': '5', 'movement_stable_seconds': '5'
+                'track_iou_threshold': str(TRACK_IOU_THRESHOLD_DEFAULT), 
+                'movement_relative_threshold': '0.02',  'movement_stable_seconds': '5'
             }
             try:
                 with open(CONFIG_PATH, 'w', encoding='utf-8') as f: config.write(f)
@@ -898,12 +898,8 @@ class MainWindow(QMainWindow):
         
         try: self.TRACK_IOU_THRESHOLD = float(config.get('Settings', 'track_iou_threshold', fallback=str(TRACK_IOU_THRESHOLD_DEFAULT)))
         except ValueError: self.TRACK_IOU_THRESHOLD = TRACK_IOU_THRESHOLD_DEFAULT
-        try: self.MOVEMENT_IOU_THRESHOLD = float(config.get('Settings', 'movement_iou_threshold', fallback='0.6'))
-        except ValueError: self.MOVEMENT_IOU_THRESHOLD = 0.6
         try: self.MOVEMENT_RELATIVE_THRESHOLD = float(config.get('Settings', 'movement_relative_threshold', fallback='0.02'))
         except ValueError: self.MOVEMENT_RELATIVE_THRESHOLD = 0.02
-        try: self.MOVEMENT_CONSECUTIVE_FRAMES = int(config.get('Settings', 'movement_consecutive_frames', fallback='5'))
-        except ValueError: self.MOVEMENT_CONSECUTIVE_FRAMES = 5
         try: self.MOVEMENT_STABLE_SECONDS = float(config.get('Settings', 'movement_stable_seconds', fallback='5'))
         except ValueError: self.MOVEMENT_STABLE_SECONDS = 5
         self.log_message(f"配置文件读取成功：推理分辨率={self.INFERENCE_SIZE}, 批量大小={self.BATCH_SIZE}")
@@ -1562,8 +1558,6 @@ class MainWindow(QMainWindow):
 
                     preview_annotate_info.append((x1, y1, x2, y2, class_display, float(det['score']), should_save))
                     
-                    if should_save:
-                        targets_to_save.append((x1, y1, x2, y2, class_display, det['score']))
 
                     
             if targets_to_save:
