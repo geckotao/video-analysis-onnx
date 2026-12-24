@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# update 2026-12-20 
+# update 2026-12-22 
 
 import sys
 import os
@@ -41,7 +41,6 @@ except ImportError:
 
 # ----获取基础路径的辅助函数----
 def get_base_dir() -> Path:
-    # 兼容 PyInstaller (sys.frozen) 和 Nuitka (__compiled__)
     is_compiled = getattr(sys, 'frozen', False) or "__compiled__" in globals() or "__compiled__" in dir()
     if is_compiled:
         return Path(sys.executable).parent
@@ -232,21 +231,41 @@ def postprocess_yolo26(output: np.ndarray, img_shape: Tuple[int, int], input_siz
     y1 = np.clip(y1, 0, img_shape[0])
     x2 = np.clip(x2, 0, img_shape[1])
     y2 = np.clip(y2, 0, img_shape[0])
+
+    # ================= NMS 逻辑 (开始) =================
+
+    boxes_for_nms = np.stack([x1, y1, x2, y2], axis=1).tolist()
+    scores_for_nms = scores.tolist()
+
     indices = cv2.dnn.NMSBoxes(
-        np.array([x1, y1, x2 - x1, y2 - y1]).T.tolist(), scores.tolist(), conf_thres, iou_thres
+        bboxes=boxes_for_nms, 
+        scores=scores_for_nms, 
+        score_threshold=conf_thres, 
+        nms_threshold=iou_thres
     )
+
+    if len(indices) > 0:
+        keep_indices = indices.flatten() # 展平索引数组
+        x1 = x1[keep_indices]
+        y1 = y1[keep_indices]
+        x2 = x2[keep_indices]
+        y2 = y2[keep_indices]
+        scores = scores[keep_indices]
+        class_ids = class_ids[keep_indices]
+    else:
+        return [] # 如果没有框留下来，直接返回空
+    # ================= NMS 逻辑 (结束) =================
+
     detections = []
-    if indices is not None and len(indices) > 0:
-        if isinstance(indices, np.ndarray): flat_indices = indices.flatten().tolist()
-        else: flat_indices = [int(item) if not isinstance(item, (list, np.ndarray)) else int(item[0]) for item in indices]
-        for i in flat_indices:
-            class_id = int(class_ids[i])
-            class_name = COCO_CLASSES[class_id] if 0 <= class_id < len(COCO_CLASSES) else 'unknown'
-            detections.append({
-                'x1': int(x1[i]), 'y1': int(y1[i]), 'x2': int(x2[i]), 'y2': int(y2[i]),
-                'score': float(scores[i]), 'class_id': class_id, 'class_name': class_name,
-                'class_cn': COCO_CLASS_MAPPING.get(class_name, class_name)
-            })
+    for i in range(len(x1)):
+        class_id = int(class_ids[i])
+        class_name = COCO_CLASSES[class_id] if 0 <= class_id < len(COCO_CLASSES) else 'unknown'
+        detections.append({
+            'x1': int(x1[i]), 'y1': int(y1[i]), 'x2': int(x2[i]), 'y2': int(y2[i]),
+            'score': float(scores[i]), 'class_id': class_id, 'class_name': class_name,
+            'class_cn': COCO_CLASS_MAPPING.get(class_name, class_name)
+        })
+        
     return detections
 
 #--- 设备选择对话框 ---
@@ -455,9 +474,8 @@ class MainWindow(QMainWindow):
         self._total_files = 1
         self._model_load_triggered = False
         self._preview_queue = queue.Queue(maxsize=10)
-        self.save_queue = queue.Queue(maxsize=100)
-        self._recent_screenshot_history = []  
-        self._history_lock = threading.Lock() 
+        self.save_queue = queue.Queue(maxsize=500)
+
         self._gpu_device_id = 0
         self._gpu_device_chosen = False
         self._gpu_devices = []
@@ -466,6 +484,10 @@ class MainWindow(QMainWindow):
         # ONNX 推理熔断机制标志位
         self._force_cpu_mode = False  
         self._gpu_crash_logged = False  
+
+        self.process_thread = None
+        self._history_lock = threading.Lock()
+        self._recent_screenshot_history = set()
 
         self.save_thread = threading.Thread(target=self._save_worker, daemon=True)
         self.save_thread.start()
@@ -870,7 +892,7 @@ class MainWindow(QMainWindow):
         try: self.INFERENCE_SIZE = max(320, min(1280, int(config.get('Settings', 'inference_size', fallback=str(INFERENCE_SIZE_DEFAULT)))))
         except ValueError: self.INFERENCE_SIZE = INFERENCE_SIZE_DEFAULT
         
-        # 从配置文件正确读取 batch_size
+        # 从配置文件读取 batch_size
         try: self.BATCH_SIZE = max(1, int(config.get('Settings', 'batch_size', fallback='1')))
         except ValueError: self.BATCH_SIZE = 1
         
@@ -1110,12 +1132,14 @@ class MainWindow(QMainWindow):
             return True
 
     def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
-        current_time = time.time()
-        expired_tids = [tid for tid, data in prev_tracks.items() if current_time - data['time'] > self.MOVEMENT_STABLE_SECONDS]
+
+        MAX_FRAME_GAP = 125 
+        expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('frame', 0) > MAX_FRAME_GAP]
         for tid in expired_tids: del prev_tracks[tid]
         
         assigned_tracks = set()
         results = []
+
         for box in current_boxes:
             best_iou = 0; best_tid = None
             for tid, data in prev_tracks.items():
@@ -1125,39 +1149,29 @@ class MainWindow(QMainWindow):
                 
             if best_iou >= self.TRACK_IOU_THRESHOLD and best_tid is not None:
                 assigned_tracks.add(best_tid)
-                prev_tracks[best_tid]['time'] = current_time 
                 results.append((box, best_tid, False))
             else:
                 new_tid = f"track_f{current_frame_idx}_{len(results)}"
                 results.append((box, new_tid, True))
+
         return results
 
-    def _recover_track_id_from_history(self, current_box, current_time):
-        """从全局历史池中寻找位置重叠的旧 Track ID"""
-        with self._history_lock:
-            valid_history = [h for h in self._recent_screenshot_history if current_time - h['time'] < 5.0]
-            best_tid = None
-            best_iou = 0.0
-            for h in valid_history:
-                iou = self._box_iou_simple(current_box, h['box'])
-                if iou > best_iou and iou > 0.2:  # 只要还有 20% 重叠，就认为是同一个目标
-                    best_iou = iou
-                    best_tid = h['track_id']
-            return best_tid
 
-    def _is_target_moving_enhanced(self, track_id, current_box, current_time, prev_tracks) -> bool:
+    def _is_target_moving_enhanced(self, track_id, current_box, current_frame_idx, prev_tracks) -> bool:
         prev_data = prev_tracks.get(track_id)
         if prev_data is None:
-            prev_tracks[track_id] = {'box': current_box, 'time': current_time, 'frame_count': 1}
-            return True
-            
-        prev_box = prev_data['box']; prev_time = prev_data['time']
+            prev_tracks[track_id] = {'box': current_box, 'frame': current_frame_idx, 'frame_count': 1}
+            return True # 第一次出现，必须截图
+        
+        prev_box = prev_data['box']
+        prev_frame = prev_data.get('frame', current_frame_idx)
         frame_count = prev_data.get('frame_count', 0) + 1
-        time_diff = current_time - prev_time
-        if time_diff <= 0:
-            prev_tracks[track_id] = {'box': current_box, 'time': current_time, 'frame_count': frame_count}
-            return False
+        frame_diff = current_frame_idx - prev_frame # 帧号相减判断时间
+        
+        if frame_diff <= 0:
+            return False 
             
+        # 计算中心点相对位移
         cx1, cy1 = (prev_box[0] + prev_box[2]) / 2, (prev_box[1] + prev_box[3]) / 2
         cx2, cy2 = (current_box[0] + current_box[2]) / 2, (current_box[1] + current_box[3]) / 2
         dx, dy = abs(cx2 - cx1), abs(cy2 - cy1)
@@ -1166,7 +1180,7 @@ class MainWindow(QMainWindow):
         rel_dx, rel_dy = dx / w_avg, dy / h_avg
         
         moved = rel_dx > self.MOVEMENT_RELATIVE_THRESHOLD or rel_dy > self.MOVEMENT_RELATIVE_THRESHOLD
-        prev_tracks[track_id] = {'box': current_box, 'time': current_time, 'frame_count': frame_count}
+        
         return moved
 
     def start_processing(self):
@@ -1195,7 +1209,8 @@ class MainWindow(QMainWindow):
         self.current_skip_frames = skip_frames 
         self.buttons_signal.emit(False, True, True)
         self.log_message("开始处理...")
-        threading.Thread(target=self.process_videos, args=(self.file_paths, self.save_folder, selected, skip_frames, only_moving, annotate, conf), daemon=True).start()
+        self.process_thread = threading.Thread(target=self.process_videos,args=(self.file_paths, self.save_folder, selected, skip_frames, only_moving, annotate, conf), daemon=True)
+        self.process_thread.start()
 
     def pause_processing(self):
         self.paused = not self.paused
@@ -1213,6 +1228,12 @@ class MainWindow(QMainWindow):
             while not self.save_queue.empty():
                 try: self.save_queue.get_nowait(); self.save_queue.task_done()
                 except: break
+
+            if self.process_thread and self.process_thread.is_alive():
+                self.log_message("等待推理线程结束...")
+                self.process_thread.join(timeout=5.0)
+                if self.process_thread.is_alive():
+                    self.log_message("[警告] 推理线程未能及时退出，强制继续关闭流程")
             self.buttons_signal.emit(True, False, False)
 
     def process_videos(self, file_paths, save_folder, selected_classes, skip_frames, only_moving, annotate_objects, confidence_threshold):
@@ -1489,7 +1510,6 @@ class MainWindow(QMainWindow):
             
             preview_annotate_info = []
             targets_to_save = []
-            current_time = time.time()
             
             if filtered_dets:
                 current_boxes = [(det['x1'], det['y1'], det['x2'], det['y2']) for det in filtered_dets]
@@ -1500,22 +1520,51 @@ class MainWindow(QMainWindow):
                     x1, y1, x2, y2 = box
                     class_name = det['class_name']
                     class_display = det['class_cn']
-                    
-                    # ================= 基础移动判定  =================
+
+                    track_data = prev_tracks.get(track_id, {})
+                    has_been_saved = track_data.get('has_been_saved', False)
+
                     should_save = True
-                    if only_moving:
-                        should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], current_time, prev_tracks)
+
+                    if has_been_saved:
+                        should_save = False 
+                    elif only_moving:
+                        # 如果是第一次判定，且勾选了“只对移动目标截图”
+                        should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], frame_count, prev_tracks)
+
+                    if should_save:
+                        # 决定截图，立刻给该 Track ID 打上“已截图”的永久标记
+                        if track_id in prev_tracks:
+                            prev_tracks[track_id]['has_been_saved'] = True
+                        else:
+                            prev_tracks[track_id] = {
+                                'box': [x1, y1, x2, y2], 
+                                'frame': frame_count, 
+                                'frame_count': 1, 
+                                'has_been_saved': True # 标记已截图
+                            }
+                        
+                        # 将目标加入待保存列表
+                        targets_to_save.append((x1, y1, x2, y2, class_display, det['score']))
                     else:
+                        # 如果不截图，也要更新一下它的坐标和帧号，保持跟踪连贯
                         if track_id in prev_tracks:
                             prev_tracks[track_id]['box'] = [x1, y1, x2, y2]
-                            prev_tracks[track_id]['time'] = current_time
+                            prev_tracks[track_id]['frame'] = frame_count
                             prev_tracks[track_id]['frame_count'] = prev_tracks[track_id].get('frame_count', 0) + 1
-                            
+                        else:
+                            prev_tracks[track_id] = {
+                                'box': [x1, y1, x2, y2], 
+                                'frame': frame_count, 
+                                'frame_count': 1, 
+                                'has_been_saved': False
+                            }
+
                     preview_annotate_info.append((x1, y1, x2, y2, class_display, float(det['score']), should_save))
                     
                     if should_save:
                         targets_to_save.append((x1, y1, x2, y2, class_display, det['score']))
-                    # ===============
+
                     
             if targets_to_save:
                 video_name = Path(file_path).stem
@@ -1538,7 +1587,7 @@ class MainWindow(QMainWindow):
                     filename = f"{video_name}_frame{frame_count}_{safe_class}.jpg"
                     save_path = os.path.join(save_folder, filename)
                     try:
-                        self.save_queue.put_nowait((image_to_save, save_path))
+                        self.save_queue.put((image_to_save, save_path), timeout=2.0)
                         with self._stats_lock:
                             self._stats['total_targets'] += 1
                             self._stats['targets_by_class'][class_display] = self._stats['targets_by_class'].get(class_display, 0) + 1
@@ -1596,10 +1645,16 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.stopped = True
+        self.pause_event.set()  # 防止关闭窗口时，线程死锁在暂停等待中
+        if getattr(self, 'process_thread', None) and self.process_thread.is_alive():
+            self.log_message("正在关闭推理线程...")
+            self.process_thread.join(timeout=5.0)
         try:
             self.save_queue.put(None)
-            self.save_thread.join(timeout=2)
+            if self.save_thread.is_alive():
+                self.save_thread.join(timeout=2.0)
         except: pass
+            
         event.accept() 
 
     def on_processing_finished(self, task_file_path: str):
