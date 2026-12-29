@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# update 2026-12-22 
+update = "2026-12-28"
 
 import sys
 import os
@@ -16,6 +16,8 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any
+
+# ================= PySide6 UI 库导入 =================
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
     QCheckBox, QProgressBar, QTextEdit, QFileDialog, QMessageBox,
@@ -25,7 +27,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QPixmap, QImage, QIcon, QPen, QColor, QPainter, QFont
 from PySide6.QtCore import Qt, QTimer, QPoint, Signal, QRect
 
-# --- 依赖检查 ---
+# ================= 依赖检查 =================
 try:
     import onnxruntime as ort
     ONNX_AVAILABLE = True
@@ -39,8 +41,9 @@ try:
 except ImportError:
     PYAV_AVAILABLE = False
 
-# ----获取基础路径的辅助函数----
+# ================= 获取基础路径的辅助函数 =================
 def get_base_dir() -> Path:
+    """判断是打包后的 exe 环境还是 Python 脚本环境，返回对应的基础目录"""
     is_compiled = getattr(sys, 'frozen', False) or "__compiled__" in globals() or "__compiled__" in dir()
     if is_compiled:
         return Path(sys.executable).parent
@@ -48,18 +51,27 @@ def get_base_dir() -> Path:
 
 BASE_DIR = get_base_dir()
 
-# --- 常量与配置 ---
+# ================= 常量与配置 =================
 CONFIG_PATH = str(BASE_DIR / 'set.ini')
 LOG_DIR = BASE_DIR / "logs"
 LOG_FILE_PATH = LOG_DIR / "app_runtime.log"
 ICON_PATH = BASE_DIR / "favicon.ico"
 VIEWER_EXE_NAME = "viewer.exe"
-NMS_IOU_THRESHOLD_DEFAULT = 0.35
-INFERENCE_SIZE_DEFAULT = 640
-TRACK_IOU_THRESHOLD_DEFAULT = 0.3
+
+# 默认超参数
+DEFAULT_MODEL_PATH = './models/yolo26x.onnx'
+DEFAULT_INFERENCE_SIZE = 640
+DEFAULT_BATCH_SIZE = 1
+DEFAULT_NMS_IOU_THRESHOLD = 0.45 
+DEFAULT_TRACK_IOU_THRESHOLD = 0.3
+DEFAULT_TRACK_DIST_RATIO = 0.5
+DEFAULT_MOVEMENT_RELATIVE_THRESHOLD = 0.02
+DEFAULT_MOVEMENT_STABLE_SECONDS = 5.0
+
 FILENAME_SANITIZE_REGEX = re.compile(r'\s+')
 FILENAME_INVALID_CHARS = r'<>:"/|?*'
 
+# COCO 80 类 英文到中文的映射字典
 COCO_CLASS_MAPPING = {
     'person': '人', 'bicycle': '自行车', 'car': '小车', 'motorcycle': '摩托车',
     'airplane': '飞机', 'bus': '客车', 'train': '火车', 'truck': '货车', 'boat': '船',
@@ -82,6 +94,8 @@ COCO_CLASS_MAPPING = {
     'teddy bear': '泰迪熊', 'hair drier': '吹风机', 'toothbrush': '牙刷'
 }
 COCO_CLASSES = list(COCO_CLASS_MAPPING.keys())
+
+# 用于绘制边界框的颜色池
 COLORS = [
     (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255), (0, 255, 255),
     (128, 0, 0), (0, 128, 0), (0, 0, 128), (128, 128, 0), (128, 0, 128), (0, 128, 255),
@@ -91,6 +105,7 @@ COLORS_COUNT = len(COLORS)
 
 # ================= PyAV 工具函数 =================
 def is_valid_frame(arr):
+    """检查视频帧是否为有效画面（过滤黑屏、纯色屏、雪花屏等无效帧）"""
     if arr is None or arr.size == 0: return False
     std_val = float(arr.std())
     if std_val <= 5.0: return False
@@ -104,22 +119,20 @@ def is_valid_frame(arr):
     return True
 
 def safe_to_bgr(frame):
+    """安全地将 PyAV 帧转换为 OpenCV 的 BGR 格式 numpy 数组"""
     if frame is None: return None
-    try:
-        arr = frame.to_ndarray(format="bgr24")
-        if arr is not None and arr.size > 0: return arr
-    except Exception: pass
-    try:
-        arr = frame.to_ndarray(format="yuv420p")
-        if arr is not None and arr.size > 0: return cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_I420)
-    except Exception: pass
-    try:
-        arr = frame.to_ndarray(format="rgb24")
-        if arr is not None and arr.size > 0: return arr[:, :, ::-1].copy()
-    except Exception: pass
+    for fmt, cvt_code in [("bgr24", None), ("yuv420p", cv2.COLOR_YUV2BGR_I420), ("rgb24", -1)]:
+        try:
+            arr = frame.to_ndarray(format=fmt)
+            if arr is not None and arr.size > 0:
+                if cvt_code is None: return arr
+                elif cvt_code == -1: return arr[:, :, ::-1].copy()
+                else: return cv2.cvtColor(arr, cvt_code)
+        except Exception: pass
     return None
 
 def pyav_frames(container, stream):
+    """使用 PyAV 解包并解码视频帧的生成器"""
     it = container.demux(stream)
     while True:
         try:
@@ -132,6 +145,7 @@ def pyav_frames(container, stream):
         for f in frames: yield f
 
 def get_thread_type(stream):
+    """根据编码格式决定解码线程类型"""
     try:
         codec_name = stream.codec_context.codec.name.lower()
         if 'hevc' in codec_name or 'h265' in codec_name: return "NONE"
@@ -139,17 +153,14 @@ def get_thread_type(stream):
     return "AUTO"
 
 def read_first_frame(path, max_try=5000):
+    """读取视频的有效首帧（用于 ROI 选择界面展示）"""
     if PYAV_AVAILABLE:
         c = None
         try:
             c = av.open(path)
             st = c.streams.video[0]
             st.thread_type = get_thread_type(st)
-            is_hevc = False
-            try:
-                codec_name = st.codec_context.codec.name.lower()
-                if 'hevc' in codec_name or 'h265' in codec_name: is_hevc = True
-            except: pass
+            is_hevc = 'hevc' in st.codec_context.codec.name.lower() or 'h265' in st.codec_context.codec.name.lower()
             preheat_frames = 15 if is_hevc else 0
             n = 0
             for f in pyav_frames(c, st):
@@ -168,120 +179,176 @@ def read_first_frame(path, max_try=5000):
         if cap.isOpened():
             for _ in range(max_try):
                 ret, frame = cap.read()
-                if ret and frame is not None: return frame, 'OpenCV'
+                if ret and frame is not None and is_valid_frame(frame): return frame, 'OpenCV'
                 if not cap.grab(): break
     finally:
         cap.release()
     return None, None
 
-# --- 辅助函数 ---
+# ================= 辅助函数 =================
 def sanitize_filename(filename: str) -> str:
+    """清理文件名，移除非法字符和多余空格"""
     cleaned = "".join(c for c in filename if unicodedata.category(c) not in ("Cc", "Cf") and c not in FILENAME_INVALID_CHARS)
     cleaned = FILENAME_SANITIZE_REGEX.sub('_', cleaned.strip())
     return cleaned[:100] or "unnamed"
 
 def cv2_to_qimage(cv_img: np.ndarray) -> QImage:
+    """将 OpenCV 的 BGR 图像转换为 Qt 的 QImage 格式（使用 .copy() 防止底层数据被回收）"""
     if cv_img is None or cv_img.size == 0: return QImage()
     rgb_image = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
     h, w, ch = rgb_image.shape
     bytes_per_line = ch * w
-    qimg = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format_RGB888)
-    qimg._data_ref = rgb_image
-    return qimg
+    return QImage(rgb_image.data.tobytes(), w, h, bytes_per_line, QImage.Format_RGB888).copy()
 
 def preprocess_batch(frames: List[np.ndarray], input_size: int = 640):
-    """批量预处理：将多帧图像转换为 4D 张量 [N, C, H, W]"""
+    """
+    YOLO 图像预处理：Letterbox 缩放与填充
+    保持原图宽高比，不足部分用灰色(114)填充，并转换为模型需要的 NCHW 格式
+    """
     batch_tensors = []
     scales, dws, dhs = [], [], []
     for img in frames:
         h, w = img.shape[:2]
         scale = min(input_size / w, input_size / h)
         new_w, new_h = int(w * scale), int(h * scale)
-        img_resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-        img_padded = np.full((input_size, input_size, 3), 128, dtype=np.float32)
+        img_resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+        img_padded = np.full((input_size, input_size, 3), 114, dtype=np.float32)
         dw = (input_size - new_w) // 2
         dh = (input_size - new_h) // 2
         img_padded[dh:dh+new_h, dw:dw+new_w, :] = img_resized
+
         img_tensor = np.transpose(img_padded / 255.0, (2, 0, 1))
         batch_tensors.append(img_tensor)
         scales.append(scale)
         dws.append(dw)
         dhs.append(dh)
+
     batch_4d = np.stack(batch_tensors, axis=0).astype(np.float32)
-    batch_4d = np.ascontiguousarray(batch_4d) # 保证内存连续，加速ONNX
+    batch_4d = np.ascontiguousarray(batch_4d)
     return batch_4d, scales, dws, dhs
 
-def postprocess_yolo26(output: np.ndarray, img_shape: Tuple[int, int], input_size: int,
-                       scale: float, dw: float, dh: float, conf_thres: float = 0.1,
-                       iou_thres: float = 0.35) -> List[Dict[str, Any]]:
-    predictions = np.squeeze(output[0])
-    if len(predictions.shape) == 1: predictions = np.expand_dims(predictions, axis=0)
-    scores = predictions[:, 4]
-    valid_mask = scores > conf_thres
-    predictions = predictions[valid_mask]
-    scores = scores[valid_mask]
-    if len(predictions) == 0: return []
-    class_ids = predictions[:, 5].astype(int)
-    boxes = predictions[:, :4]
-    x1 = (boxes[:, 0] - dw) / scale
-    y1 = (boxes[:, 1] - dh) / scale
-    x2 = (boxes[:, 2] - dw) / scale
-    y2 = (boxes[:, 3] - dh) / scale
-    x1 = np.clip(x1, 0, img_shape[1])
-    y1 = np.clip(y1, 0, img_shape[0])
-    x2 = np.clip(x2, 0, img_shape[1])
-    y2 = np.clip(y2, 0, img_shape[0])
+# ================= 自适应批量后处理函数 =================
+def postprocess_yolo26_batch(output: np.ndarray, img_shapes: List[Tuple[int, int]],
+                             input_size: int, scales: List[float], dws: List[float], dhs: List[float],
+                             conf_thres: float = 0.1,
+                             iou_thres: float = DEFAULT_NMS_IOU_THRESHOLD) -> List[List[Dict[str, Any]]]:
+    """
+    自适应批量后处理函数
+    自动兼容两种输出格式：
+    1. [batch, 84, 8400]  (标准 YOLOv8/v11 格式：需要外部 NMS)
+    2. [batch, N, 6]      (自带 NMS 的格式: x1, y1, x2, y2, score, class_id)
+    """
+    batch_size = output.shape[0]
+    batch_results = []
 
-    # ================= NMS 逻辑 (开始) =================
-
-    boxes_for_nms = np.stack([x1, y1, x2, y2], axis=1).tolist()
-    scores_for_nms = scores.tolist()
-
-    indices = cv2.dnn.NMSBoxes(
-        bboxes=boxes_for_nms, 
-        scores=scores_for_nms, 
-        score_threshold=conf_thres, 
-        nms_threshold=iou_thres
-    )
-
-    if len(indices) > 0:
-        keep_indices = indices.flatten() # 展平索引数组
-        x1 = x1[keep_indices]
-        y1 = y1[keep_indices]
-        x2 = x2[keep_indices]
-        y2 = y2[keep_indices]
-        scores = scores[keep_indices]
-        class_ids = class_ids[keep_indices]
+    # 自动检测格式：
+    # 标准格式 output 形状为 [batch, 84, 8400]，转置后最后一维是 84
+    # 自带 NMS 格式 output 形状为 [batch, N, 6]，最后一维是 6
+    # 注意：如果 output 是 3D 的，shape[-1] 是最后一维
+    if output.ndim == 3:
+        is_standard_format = (output.shape[1] == 84 and output.shape[2] == 8400)
     else:
-        return [] # 如果没有框留下来，直接返回空
-    # ================= NMS 逻辑 (结束) =================
+        is_standard_format = False
 
-    detections = []
-    for i in range(len(x1)):
-        class_id = int(class_ids[i])
-        class_name = COCO_CLASSES[class_id] if 0 <= class_id < len(COCO_CLASSES) else 'unknown'
-        detections.append({
-            'x1': int(x1[i]), 'y1': int(y1[i]), 'x2': int(x2[i]), 'y2': int(y2[i]),
-            'score': float(scores[i]), 'class_id': class_id, 'class_name': class_name,
-            'class_cn': COCO_CLASS_MAPPING.get(class_name, class_name)
-        })
-        
-    return detections
+    for b in range(batch_size):
+        img_h, img_w = img_shapes[b]
+        scale = scales[b]
+        dw = dws[b]
+        dh = dhs[b]
 
-#--- 设备选择对话框 ---
+        frame_dets = []
+
+        if is_standard_format:
+            # ================= 格式 A: [84, 8400] 标准 YOLO 格式 =================
+            predictions = output[b].T  # 转置为 [8400, 84]
+            boxes_xywh = predictions[:, :4]
+            class_probs = predictions[:, 4:]
+
+            scores = class_probs.max(axis=1)
+            class_ids = class_probs.argmax(axis=1)
+
+            valid_mask = scores > conf_thres
+            b_boxes_xywh = boxes_xywh[valid_mask]
+            b_scores = scores[valid_mask]
+            b_class_ids = class_ids[valid_mask]
+
+            if len(b_boxes_xywh) > 0:
+                x1 = b_boxes_xywh[:, 0] - b_boxes_xywh[:, 2] / 2
+                y1 = b_boxes_xywh[:, 1] - b_boxes_xywh[:, 3] / 2
+                x2 = b_boxes_xywh[:, 0] + b_boxes_xywh[:, 2] / 2
+                y2 = b_boxes_xywh[:, 1] + b_boxes_xywh[:, 3] / 2
+
+                x1 = np.clip((x1 - dw) / scale, 0, img_w)
+                y1 = np.clip((y1 - dh) / scale, 0, img_h)
+                x2 = np.clip((x2 - dw) / scale, 0, img_w)
+                y2 = np.clip((y2 - dh) / scale, 0, img_h)
+
+                boxes_for_nms = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
+                indices = cv2.dnn.NMSBoxes(
+                    bboxes=boxes_for_nms, scores=b_scores.tolist(),
+                    score_threshold=conf_thres, nms_threshold=iou_thres
+                )
+
+                if indices is not None and len(indices) > 0:
+                    keep = indices.flatten()
+                    for i in keep:
+                        cid = int(b_class_ids[i])
+                        cname = COCO_CLASSES[cid] if 0 <= cid < len(COCO_CLASSES) else 'unknown'
+                        frame_dets.append({
+                            'x1': int(x1[i]), 'y1': int(y1[i]), 'x2': int(x2[i]), 'y2': int(y2[i]),
+                            'score': float(b_scores[i]), 'class_id': cid, 'class_name': cname,
+                            'class_cn': COCO_CLASS_MAPPING.get(cname, cname)
+                        })
+        else:
+            # ================= 格式 B: [N, 6] 自带 NMS 格式 (YOLO26 默认) =================
+            predictions = output[b]  # 形状为 [N, 6]
+            for pred in predictions:
+                x1_onnx, y1_onnx, x2_onnx, y2_onnx, score, class_id = pred
+
+                # 过滤低置信度和被 NMS 抑制的框 (class_id == -1 通常表示无效框)
+                if score < conf_thres or class_id < 0:
+                    continue
+
+                # 坐标还原到原图尺寸
+                orig_x1 = np.clip((x1_onnx - dw) / scale, 0, img_w)
+                orig_y1 = np.clip((y1_onnx - dh) / scale, 0, img_h)
+                orig_x2 = np.clip((x2_onnx - dw) / scale, 0, img_w)
+                orig_y2 = np.clip((y2_onnx - dh) / scale, 0, img_h)
+
+                # 过滤面积为 0 的无效框
+                if orig_x2 <= orig_x1 or orig_y2 <= orig_y1:
+                    continue
+
+                cid = int(class_id)
+                cname = COCO_CLASSES[cid] if 0 <= cid < len(COCO_CLASSES) else 'unknown'
+
+                frame_dets.append({
+                    'x1': int(orig_x1), 'y1': int(orig_y1),
+                    'x2': int(orig_x2), 'y2': int(orig_y2),
+                    'score': float(score), 'class_id': cid, 'class_name': cname,
+                    'class_cn': COCO_CLASS_MAPPING.get(cname, cname)
+                })
+
+        batch_results.append(frame_dets)
+
+    return batch_results
+
+# ================= GPU 设备选择对话框 =================
 class GPUDeviceDialog(QDialog):
+    """启动时弹出的设备选择对话框，包含 CPU 与 GPU 的测速结果"""
     def __init__(self, parent, gpu_devices: List[Tuple[int, str]], default_idx: int = 0):
         super().__init__(parent)
-        self.gpu_devices = gpu_devices  
+        self.gpu_devices = gpu_devices
         self.setWindowTitle("选择推理设备")
         self.resize(550, 450)
         self.setModal(True)
-        
+
         layout = QVBoxLayout(self)
         title_label = QLabel("请选择用于 ONNX 推理的设备：")
         title_label.setStyleSheet("font-weight: bold; font-size: 14px;")
         layout.addWidget(title_label)
-        
+
         self.device_list = QListWidget()
         self.device_list.setStyleSheet("""
             QListWidget { font-size: 13px; padding: 5px; border: 1px solid #ccc; border-radius: 3px; }
@@ -291,7 +358,6 @@ class GPUDeviceDialog(QDialog):
         for idx, (device_id, device_name) in enumerate(gpu_devices):
             item = QListWidgetItem(device_name)
             self.device_list.addItem(item)
-        
         self.device_list.setCurrentRow(default_idx)
         layout.addWidget(self.device_list)
 
@@ -299,12 +365,12 @@ class GPUDeviceDialog(QDialog):
         tip_label.setStyleSheet("color: #666; font-size: 12px; margin-top: 5px;")
         tip_label.setWordWrap(True)
         layout.addWidget(tip_label)
-        
+
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         self.ok_btn = QPushButton("确定")
         self.ok_btn.setMinimumWidth(120)
-        self.ok_btn.setDefault(True)  
+        self.ok_btn.setDefault(True)
         self.ok_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.ok_btn)
         layout.addLayout(btn_layout)
@@ -312,20 +378,24 @@ class GPUDeviceDialog(QDialog):
     def get_selected_device_id(self) -> int:
         row = self.device_list.currentRow()
         if 0 <= row < len(self.gpu_devices):
-            return self.gpu_devices[row][0]  
+            return self.gpu_devices[row][0]
         return -1
 
-
-# --- 自定义控件 ---
+# ================= 自定义控件 =================
 class ClickableLabel(QLabel):
+    """支持左键点击和右键点击的 QLabel，用于 ROI 绘制"""
     clicked = Signal(QPoint)
     right_clicked = Signal()
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton: self.clicked.emit(event.position().toPoint())
-        elif event.button() == Qt.RightButton: self.right_clicked.emit()
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(event.position().toPoint())
+        elif event.button() == Qt.RightButton:
+            self.right_clicked.emit()
         super().mousePressEvent(event)
 
 class ROIDialog(QDialog):
+    """ROI (关注区域) 多边形选择对话框"""
     def __init__(self, parent, frame):
         super().__init__(parent)
         self.setWindowTitle("选择关注区域 (ROI)")
@@ -337,14 +407,19 @@ class ROIDialog(QDialog):
         self.offset_x = 0
         self.offset_y = 0
         self.pixmap = None
+        self._painting = False
+        self._resize_timer = QTimer()
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self.update_display)
+
         self.image_label = ClickableLabel()
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setStyleSheet("background-color: black;")
         self.image_label.clicked.connect(self._on_image_click)
         self.image_label.right_clicked.connect(self._on_image_right_click)
-        self.image_label.setMinimumSize(0, 0)
         self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setMinimumSize(400, 300)
+
         layout = QVBoxLayout(self)
         layout.addWidget(self.image_label)
         btn_layout = QHBoxLayout()
@@ -361,48 +436,58 @@ class ROIDialog(QDialog):
         self.update_display()
 
     def update_display(self):
-        label_rect = self.image_label.contentsRect()
-        label_w, label_h = label_rect.width(), label_rect.height()
-        if label_w <= 1 or label_h <= 1: return
-        scale_w = label_w / self.w
-        scale_h = label_h / self.h
-        self.scale = min(scale_w, scale_h)
-        new_w = int(self.w * self.scale)
-        new_h = int(self.h * self.scale)
-        resized = cv2.resize(self.frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        qimg = cv2_to_qimage(resized)
-        self.pixmap = QPixmap.fromImage(qimg)
-        self.offset_x = (label_w - new_w) // 2
-        self.offset_y = (label_h - new_h) // 2
-        canvas = QPixmap(label_w, label_h)
-        canvas.fill(Qt.black)
-        painter = QPainter(canvas)
-        painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
-        painter.end()
-        self.image_label.setPixmap(canvas)
-        self.redraw_roi()
+        if self._painting: return
+        self._painting = True
+        try:
+            label_rect = self.image_label.contentsRect()
+            label_w, label_h = label_rect.width(), label_rect.height()
+            if label_w <= 1 or label_h <= 1: return
+            scale_w = label_w / self.w
+            scale_h = label_h / self.h
+            self.scale = min(scale_w, scale_h)
+            new_w = int(self.w * self.scale)
+            new_h = int(self.h * self.scale)
+            resized = cv2.resize(self.frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            self.pixmap = QPixmap.fromImage(cv2_to_qimage(resized))
+            self.offset_x = (label_w - new_w) // 2
+            self.offset_y = (label_h - new_h) // 2
+            canvas = QPixmap(label_w, label_h)
+            canvas.fill(Qt.black)
+            painter = QPainter(canvas)
+            painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
+            painter.end()
+            self.image_label.setPixmap(canvas)
+            self.redraw_roi()
+        finally:
+            self._painting = False
 
     def redraw_roi(self):
-        if not hasattr(self, 'pixmap') or self.pixmap.isNull(): return
-        label_rect = self.image_label.contentsRect()
-        canvas = QPixmap(label_rect.width(), label_rect.height())
-        canvas.fill(Qt.black)
-        painter = QPainter(canvas)
-        painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
-        if len(self.points_orig) >= 1:
-            points_on_label = [QPoint(int(x * self.scale + self.offset_x), int(y * self.scale + self.offset_y)) for x, y in self.points_orig]
-            pen = QPen(QColor("lime"), 2)
-            painter.setPen(pen)
-            for i in range(len(points_on_label) - 1): painter.drawLine(points_on_label[i], points_on_label[i + 1])
-            if len(points_on_label) >= 3:
-                pen.setStyle(Qt.DashLine)
+        if self._painting or not hasattr(self, 'pixmap') or self.pixmap.isNull(): return
+        self._painting = True
+        try:
+            label_rect = self.image_label.contentsRect()
+            canvas = QPixmap(label_rect.width(), label_rect.height())
+            canvas.fill(Qt.black)
+            painter = QPainter(canvas)
+            painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
+            if len(self.points_orig) >= 1:
+                points_on_label = [QPoint(int(x * self.scale + self.offset_x), int(y * self.scale + self.offset_y)) for x, y in self.points_orig]
+                pen = QPen(QColor("lime"), 2)
                 painter.setPen(pen)
-                painter.drawLine(points_on_label[-1], points_on_label[0])
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("red"))
-            for pt in points_on_label: painter.drawEllipse(pt, 4, 4)
-        painter.end()
-        self.image_label.setPixmap(canvas)
+                for i in range(len(points_on_label) - 1):
+                    painter.drawLine(points_on_label[i], points_on_label[i + 1])
+                if len(points_on_label) >= 3:
+                    pen.setStyle(Qt.DashLine)
+                    painter.setPen(pen)
+                    painter.drawLine(points_on_label[-1], points_on_label[0])
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("red"))
+                for pt in points_on_label:
+                    painter.drawEllipse(pt, 4, 4)
+            painter.end()
+            self.image_label.setPixmap(canvas)
+        finally:
+            self._painting = False
 
     def _on_image_click(self, pos: QPoint):
         x_img = (pos.x() - self.offset_x) / self.scale
@@ -418,17 +503,22 @@ class ROIDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        QTimer.singleShot(50, self.update_display)
+        if hasattr(self, '_resize_timer'):
+            self._resize_timer.stop()
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self.update_display)
+        self._resize_timer.start(100)
 
     def reset(self):
         self.points_orig.clear()
         self.redraw_roi()
 
-    def get_roi(self):
+    def get_roi(self) -> Optional[np.ndarray]:
         if len(self.points_orig) < 3: return None
         return np.array([(int(round(x)), int(round(y))) for x, y in self.points_orig], dtype=np.int32)
 
-# --- 主窗口 ---
+# ================= 主窗口 =================
 class MainWindow(QMainWindow):
     show_gpu_dialog_signal = Signal()
     buttons_signal = Signal(bool, bool, bool)
@@ -448,22 +538,28 @@ class MainWindow(QMainWindow):
         self.class_names = {i: name for i, name in enumerate(COCO_CLASSES)}
         self.CHINESE_TO_ENGLISH = {v: k for k, v in COCO_CLASS_MAPPING.items()}
         self.class_checkboxes = []
+
         LOG_DIR.mkdir(exist_ok=True)
         with open(LOG_FILE_PATH, "w", encoding="utf-8") as f: pass
-        
+
+        # ONNX 模型相关
         self.onnx_session = None
         self.onnx_input_name = None
         self.onnx_input_shape = None
         self._model_loaded = False
+
+        # 线程与状态控制
         self._preview_active = False
         self.paused = False
-        self.pause_event = threading.Event()  
+        self.pause_event = threading.Event()
         self.stopped = False
         self.file_paths = []
         self.save_folder = ""
         self.roi = None
         self._processing_finished_normally = False
         self._generated_screenshot_paths = []
+
+        # 线程锁
         self._stats_lock = threading.Lock()
         self._paths_lock = threading.Lock()
         self._progress_lock = threading.Lock()
@@ -473,27 +569,26 @@ class MainWindow(QMainWindow):
         self._processing_file_index = -1
         self._total_files = 1
         self._model_load_triggered = False
+
+        # 队列
         self._preview_queue = queue.Queue(maxsize=10)
         self.save_queue = queue.Queue(maxsize=500)
 
+        # GPU 设备相关
         self._gpu_device_id = 0
         self._gpu_device_chosen = False
         self._gpu_devices = []
         self._test_input_name = 'images'
-        
-        # ONNX 推理熔断机制标志位
-        self._force_cpu_mode = False  
-        self._gpu_crash_logged = False  
-
         self.process_thread = None
-        self._history_lock = threading.Lock()
-        self._recent_screenshot_history = set()
 
+        # 启动后台保存线程
         self.save_thread = threading.Thread(target=self._save_worker, daemon=True)
         self.save_thread.start()
+
         self.setup_ui()
         self.load_configuration()
-        
+
+        # 绑定信号与槽
         self.show_gpu_dialog_signal.connect(self._show_gpu_device_dialog)
         self.log_signal.connect(self._update_log_ui)
         self.status_signal.connect(self._update_status_ui)
@@ -501,7 +596,8 @@ class MainWindow(QMainWindow):
         self.fps_signal.connect(self._update_fps_ui)
         self.targets_signal.connect(self._update_targets_ui)
         self.buttons_signal.connect(self._update_buttons_ui)
-        
+
+        # 定时器
         self.stats_timer = QTimer()
         self.stats_timer.timeout.connect(self.update_stats_periodically)
         self.stats_timer.start(500)
@@ -510,6 +606,7 @@ class MainWindow(QMainWindow):
         self.progress_timer = QTimer()
         self.progress_timer.timeout.connect(self._update_progress_bar)
         self.progress_timer.start(100)
+
         self.model_loaded_signal.connect(self.on_model_loaded)
         self.processing_finished_signal.connect(self.on_processing_finished)
 
@@ -518,14 +615,19 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'log_text') and self.log_text:
             self.log_text.append(message)
             self.log_text.verticalScrollBar().setValue(self.log_text.verticalScrollBar().maximum())
+
     def _update_status_ui(self, text: str):
         if hasattr(self, 'status_label') and self.status_label: self.status_label.setText(text)
+
     def _update_progress_ui(self, value: int):
         if hasattr(self, 'progress_bar') and self.progress_bar: self.progress_bar.setValue(value)
+
     def _update_fps_ui(self, fps: float):
         if hasattr(self, 'fps_label') and self.fps_label: self.fps_label.setText(f"FPS(每秒处理帧数): {fps:.1f}")
+
     def _update_targets_ui(self, targets: int):
         if hasattr(self, 'targets_label') and self.targets_label: self.targets_label.setText(f"截图数（未去重）: {targets}")
+
     def _update_buttons_ui(self, start_en: bool, pause_en: bool, stop_en: bool):
         if hasattr(self, 'start_button'): self.start_button.setEnabled(start_en)
         if hasattr(self, 'pause_button'): self.pause_button.setEnabled(pause_en)
@@ -549,9 +651,9 @@ class MainWindow(QMainWindow):
             self._gpu_devices = self._get_directml_devices()
             self._gpu_device_chosen = False
             self._gpu_device_id = 0
-            self._show_gpu_device_dialog() 
+            self._show_gpu_device_dialog()
         else:
-            self._gpu_devices = []
+            self._gpu_devices = [(-1, f"默认使用 CPU (尺寸:{self.INFERENCE_SIZE})")]
             self._gpu_device_id = -1
             self.log_message("未检测到 DirectML，将直接使用 CPU 推理")
         self.update_status("模型加载中...")
@@ -561,11 +663,10 @@ class MainWindow(QMainWindow):
     def _get_directml_devices(self) -> List[Tuple[int, str]]:
         devices = []
         if sys.platform != 'win32': return devices
-        size = getattr(self, 'INFERENCE_SIZE', INFERENCE_SIZE_DEFAULT)
+        size = getattr(self, 'INFERENCE_SIZE', DEFAULT_INFERENCE_SIZE)
         self.log_message(f"正在使用统一的 INFERENCE_SIZE={size} 进行 CPU 与 GPU 速度测试...")
         test_input = np.random.randn(1, 3, size, size).astype(np.float32)
-        
-        # ================= 测试 CPU 推理速度 =================
+
         cpu_times = []
         try:
             self.log_message("正在测试 CPU 推理速度...")
@@ -579,13 +680,10 @@ class MainWindow(QMainWindow):
             import gc; gc.collect()
         except Exception as e:
             self.log_message(f"CPU 测试异常: {e}")
-            
         if cpu_times:
             avg_cpu = sum(cpu_times) / len(cpu_times)
             devices.append((-1, f"CPU (尺寸:{size}，测试耗时：{avg_cpu:.0f}ms)"))
-            self.log_message(f"CPU 平均推理时间：{avg_cpu:.0f}ms")
 
-        # ================= 测试 DirectML GPU 推理速度 =================
         for device_id in range(2):
             test_session = None
             try:
@@ -597,22 +695,19 @@ class MainWindow(QMainWindow):
                     inference_times = []
                     for _ in range(3):
                         start_infer = time.time()
-                        test_session.run(None, {input_name: test_input}) 
+                        test_session.run(None, {input_name: test_input})
                         inference_times.append((time.time() - start_infer) * 1000)
                     avg_infer_time = sum(inference_times) / len(inference_times)
                     device_name = f"GPU {device_id} (尺寸:{size}，测试耗时：{avg_infer_time:.0f}ms)"
                     devices.append((device_id, device_name))
-                    self.log_message(f"GPU ID {device_id} 平均推理时间：{avg_infer_time:.0f}ms")
             except Exception:
                 break
             finally:
-                if test_session is not None: 
+                if test_session is not None:
                     del test_session
                     import gc; gc.collect()
-                    
         if not devices:
             devices = [(-1, f"默认使用 CPU (尺寸:{size})")]
-            
         return devices
 
     def _load_in_thread(self):
@@ -627,8 +722,6 @@ class MainWindow(QMainWindow):
         try:
             self.log_message("可用的推理设备（含速度测试）：")
             for device_id, gpu_name in self._gpu_devices: self.log_message(f"   {gpu_name}")
-            
-            # 寻找耗时最短的设备作为默认选中
             default_idx = 0
             min_time = float('inf')
             for idx, (_, name) in enumerate(self._gpu_devices):
@@ -638,15 +731,12 @@ class MainWindow(QMainWindow):
                     if t < min_time:
                         min_time = t
                         default_idx = idx
-                        
-            self.log_message("等待用户选择推理设备...")
             dialog = GPUDeviceDialog(self, self._gpu_devices, default_idx)
             if dialog.exec():
                 selected_id = dialog.get_selected_device_id()
                 self._gpu_device_id = selected_id
                 self.log_message(f"用户选择设备 ID {selected_id}")
             else:
-                # 用户直接点击窗口右上角 X 关闭对话框的处理
                 self._gpu_device_id = -1
                 self.log_message("用户关闭对话框，默认使用 CPU 推理")
         except Exception as e:
@@ -670,10 +760,11 @@ class MainWindow(QMainWindow):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
+
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
         left_layout.setAlignment(Qt.AlignTop)
-        
+
         video_layout = QHBoxLayout()
         video_layout.addWidget(QLabel("选择视频文件:"))
         self.video_entry = QLineEdit()
@@ -682,7 +773,7 @@ class MainWindow(QMainWindow):
         video_layout.addWidget(self.video_entry)
         video_layout.addWidget(video_browse_btn)
         left_layout.addLayout(video_layout)
-        
+
         save_layout = QHBoxLayout()
         save_layout.addWidget(QLabel("截图保存路径:"))
         self.save_path_entry = QLineEdit()
@@ -691,7 +782,7 @@ class MainWindow(QMainWindow):
         save_layout.addWidget(self.save_path_entry)
         save_layout.addWidget(save_browse_btn)
         left_layout.addLayout(save_layout)
-        
+
         classes_group = QGroupBox("选择目标类别")
         classes_layout = QVBoxLayout()
         btn_layout = QHBoxLayout()
@@ -719,7 +810,7 @@ class MainWindow(QMainWindow):
         classes_layout.addWidget(scroll_area)
         classes_group.setLayout(classes_layout)
         left_layout.addWidget(classes_group)
-        
+
         options_group = QGroupBox("处理选项")
         options_layout = QGridLayout()
         options_layout.addWidget(QLabel("跳帧数:"), 0, 0)
@@ -729,7 +820,7 @@ class MainWindow(QMainWindow):
         options_layout.addWidget(QLabel("置信度阈值:"), 1, 0)
         self.confidence_entry = QLineEdit("0.1")
         options_layout.addWidget(self.confidence_entry, 1, 1)
-        options_layout.addWidget(QLabel("(0.0-1.0，实时调整)"), 1, 2)
+        options_layout.addWidget(QLabel("(0.0-1.0)"), 1, 2)
         self.only_moving_var = QCheckBox("只对移动目标截图")
         self.only_moving_var.setChecked(True)
         self.annotate_var = QCheckBox("在截图中标注目标")
@@ -753,7 +844,7 @@ class MainWindow(QMainWindow):
         options_layout.addLayout(preview_layout, 3, 1)
         options_group.setLayout(options_layout)
         left_layout.addWidget(options_group)
-        
+
         ctrl_layout = QHBoxLayout()
         self.start_button = QPushButton("开始处理")
         self.start_button.setEnabled(False)
@@ -768,7 +859,7 @@ class MainWindow(QMainWindow):
         ctrl_layout.addWidget(self.pause_button)
         ctrl_layout.addWidget(self.stop_button)
         left_layout.addLayout(ctrl_layout)
-        
+
         stats_group = QGroupBox("实时统计")
         stats_layout = QVBoxLayout()
         self.fps_label = QLabel("FPS(每秒处理帧数): 0.0")
@@ -777,11 +868,13 @@ class MainWindow(QMainWindow):
         stats_layout.addWidget(self.targets_label)
         stats_group.setLayout(stats_layout)
         left_layout.addWidget(stats_group)
-        
+
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
         right_layout.setSpacing(6)
         right_layout.setContentsMargins(8, 8, 8, 8)
+        self.right_layout = right_layout
+        self._view_results_button = None
         self.status_label = QLabel("推理设备检测中...")
         self.status_label.setStyleSheet("color: #666; font-weight: bold;")
         right_layout.addWidget(self.status_label)
@@ -802,7 +895,6 @@ class MainWindow(QMainWindow):
         self.preview_label.setStyleSheet("background-color: black; color: white;")
         preview_layout_widget.addWidget(self.preview_label)
         right_layout.addWidget(preview_group, stretch=1)
-        
         main_layout.addWidget(left_widget, 1)
         main_layout.addWidget(right_widget, 2)
 
@@ -817,7 +909,8 @@ class MainWindow(QMainWindow):
         except Exception: pass
         self.log_signal.emit(formatted)
 
-    def update_status(self, text: str): self.status_signal.emit(text)
+    def update_status(self, text: str):
+        self.status_signal.emit(text)
 
     def _save_worker(self):
         while True:
@@ -826,56 +919,47 @@ class MainWindow(QMainWindow):
                 if task is None: break
                 image, save_path = task
                 os.makedirs(os.path.dirname(save_path), exist_ok=True)
-                ret, buffer = cv2.imencode('.jpg', image)
+                ext = os.path.splitext(save_path)[1]
+                if not ext: ext = '.jpg'
+                ret, buffer = cv2.imencode(ext, image)
                 if ret:
                     with open(save_path, 'wb') as f: f.write(buffer)
                 self.save_queue.task_done()
-            except Exception as e: self.log_message(f"[保存错误] {e}")
+            except Exception as e:
+                self.log_message(f"[保存错误] {e}")
 
     def launch_result_viewer(self, task_file_path: str):
         try:
-            # 统一判断是否为编译模式（兼容 PyInstaller 和 Nuitka）
             is_compiled = getattr(sys, 'frozen', False) or "__compiled__" in globals() or "__compiled__" in dir()
-            
             if is_compiled:
-                # ================= 编译模式 (打包后的 exe) =================
                 viewer_exe = BASE_DIR / VIEWER_EXE_NAME
                 if not viewer_exe.exists():
-                    self.log_message(f"错误：{VIEWER_EXE_NAME} 不存在于 {viewer_exe}")
-                    QMessageBox.critical(self, "错误", f"未找到 {VIEWER_EXE_NAME}，请确保它与主程序在同一目录！")
+                    QMessageBox.critical(self, "错误", f"未找到 {VIEWER_EXE_NAME}！")
                     return
-                
-                # 直接调用编译好的 exe
                 cmd = [str(viewer_exe), "--task", task_file_path]
-                self.log_message(f"已启动 {VIEWER_EXE_NAME} (编译模式)，加载任务文件：{task_file_path}")
-                
             else:
-                # ================= 调试模式 (直接运行 .py 脚本) =================
                 viewer_py = BASE_DIR / "View_results.py"
                 if not viewer_py.exists():
-                    self.log_message(f"错误：View_results.py 不存在于 {viewer_py}")
-                    QMessageBox.critical(self, "错误", f"未找到 View_results.py，请确保它与 app.py 在同一目录！")
+                    QMessageBox.critical(self, "错误", f"未找到 View_results.py！")
                     return
-                
-                # 使用当前环境的 Python 解释器来运行 View_results.py
                 cmd = [sys.executable, str(viewer_py), "--task", task_file_path]
-                self.log_message(f"已启动 View_results.py (调试模式)，加载任务文件：{task_file_path}")
-            
-            # 启动子进程
             subprocess.Popen(cmd)
-            
         except Exception as e:
-            self.log_message(f"启动结果查看器失败：{e}")
             QMessageBox.critical(self, "错误", f"无法启动结果查看器：\n{str(e)}")
 
     def load_configuration(self):
+        """读取或创建 set.ini 配置文件"""
         config = configparser.ConfigParser()
         if not os.path.exists(CONFIG_PATH):
             config['Settings'] = {
-                'model_path': './models/yolo26x.onnx', 'nms_iou_threshold': str(NMS_IOU_THRESHOLD_DEFAULT),
-                'inference_size': str(INFERENCE_SIZE_DEFAULT), 'batch_size': '1',
-                'track_iou_threshold': str(TRACK_IOU_THRESHOLD_DEFAULT), 
-                'movement_relative_threshold': '0.02',  'movement_stable_seconds': '5'
+                'model_path': DEFAULT_MODEL_PATH,
+                'nms_iou_threshold': str(DEFAULT_NMS_IOU_THRESHOLD),
+                'inference_size': str(DEFAULT_INFERENCE_SIZE),
+                'batch_size': str(DEFAULT_BATCH_SIZE),
+                'track_iou_threshold': str(DEFAULT_TRACK_IOU_THRESHOLD),
+                'track_dist_ratio': str(DEFAULT_TRACK_DIST_RATIO),
+                'movement_relative_threshold': str(DEFAULT_MOVEMENT_RELATIVE_THRESHOLD),
+                'movement_stable_seconds': str(DEFAULT_MOVEMENT_STABLE_SECONDS)
             }
             try:
                 with open(CONFIG_PATH, 'w', encoding='utf-8') as f: config.write(f)
@@ -885,24 +969,25 @@ class MainWindow(QMainWindow):
                 return False
         else:
             config.read(CONFIG_PATH, encoding='utf-8')
-            
-        self.MODEL_PATH = config.get('Settings', 'model_path', fallback='./models/yolo26x.onnx')
-        try: self.NMS_IOU_THRESHOLD = max(0.0, min(1.0, float(config.get('Settings', 'nms_iou_threshold', fallback=str(NMS_IOU_THRESHOLD_DEFAULT)))))
-        except ValueError: self.NMS_IOU_THRESHOLD = NMS_IOU_THRESHOLD_DEFAULT
-        try: self.INFERENCE_SIZE = max(320, min(1280, int(config.get('Settings', 'inference_size', fallback=str(INFERENCE_SIZE_DEFAULT)))))
-        except ValueError: self.INFERENCE_SIZE = INFERENCE_SIZE_DEFAULT
-        
-        # 从配置文件读取 batch_size
-        try: self.BATCH_SIZE = max(1, int(config.get('Settings', 'batch_size', fallback='1')))
-        except ValueError: self.BATCH_SIZE = 1
-        
-        try: self.TRACK_IOU_THRESHOLD = float(config.get('Settings', 'track_iou_threshold', fallback=str(TRACK_IOU_THRESHOLD_DEFAULT)))
-        except ValueError: self.TRACK_IOU_THRESHOLD = TRACK_IOU_THRESHOLD_DEFAULT
-        try: self.MOVEMENT_RELATIVE_THRESHOLD = float(config.get('Settings', 'movement_relative_threshold', fallback='0.02'))
-        except ValueError: self.MOVEMENT_RELATIVE_THRESHOLD = 0.02
-        try: self.MOVEMENT_STABLE_SECONDS = float(config.get('Settings', 'movement_stable_seconds', fallback='5'))
-        except ValueError: self.MOVEMENT_STABLE_SECONDS = 5
-        self.log_message(f"配置文件读取成功：推理分辨率={self.INFERENCE_SIZE}, 批量大小={self.BATCH_SIZE}")
+
+        # 读取配置项并做边界校验（fallback 全部使用 DEFAULT_* 常量）
+        self.MODEL_PATH = config.get('Settings', 'model_path', fallback=DEFAULT_MODEL_PATH)
+        try: self.NMS_IOU_THRESHOLD = max(0.0, min(1.0, float(config.get('Settings', 'nms_iou_threshold', fallback=str(DEFAULT_NMS_IOU_THRESHOLD)))))
+        except ValueError: self.NMS_IOU_THRESHOLD = DEFAULT_NMS_IOU_THRESHOLD
+        try: self.INFERENCE_SIZE = max(320, min(1280, int(config.get('Settings', 'inference_size', fallback=str(DEFAULT_INFERENCE_SIZE)))))
+        except ValueError: self.INFERENCE_SIZE = DEFAULT_INFERENCE_SIZE
+        try: self.BATCH_SIZE = max(1, int(config.get('Settings', 'batch_size', fallback=str(DEFAULT_BATCH_SIZE))))
+        except ValueError: self.BATCH_SIZE = DEFAULT_BATCH_SIZE
+        try: self.TRACK_IOU_THRESHOLD = float(config.get('Settings', 'track_iou_threshold', fallback=str(DEFAULT_TRACK_IOU_THRESHOLD)))
+        except ValueError: self.TRACK_IOU_THRESHOLD = DEFAULT_TRACK_IOU_THRESHOLD
+        try: self.TRACK_DIST_RATIO = float(config.get('Settings', 'track_dist_ratio', fallback=str(DEFAULT_TRACK_DIST_RATIO)))
+        except ValueError: self.TRACK_DIST_RATIO = DEFAULT_TRACK_DIST_RATIO
+        try: self.MOVEMENT_RELATIVE_THRESHOLD = float(config.get('Settings', 'movement_relative_threshold', fallback=str(DEFAULT_MOVEMENT_RELATIVE_THRESHOLD)))
+        except ValueError: self.MOVEMENT_RELATIVE_THRESHOLD = DEFAULT_MOVEMENT_RELATIVE_THRESHOLD
+        try: self.MOVEMENT_STABLE_SECONDS = float(config.get('Settings', 'movement_stable_seconds', fallback=str(DEFAULT_MOVEMENT_STABLE_SECONDS)))
+        except ValueError: self.MOVEMENT_STABLE_SECONDS = DEFAULT_MOVEMENT_STABLE_SECONDS
+
+        self.log_message(f"配置文件读取成功：推理分辨率={self.INFERENCE_SIZE}, 批量大小={self.BATCH_SIZE}, NMS_IoU={self.NMS_IOU_THRESHOLD}")
         return True
 
     def load_model(self):
@@ -920,8 +1005,10 @@ class MainWindow(QMainWindow):
             selected_gpu_name = "CPU"
             if 'DmlExecutionProvider' in available_providers and self._gpu_device_id >= 0:
                 selected_device_id = self._gpu_device_id
-                if self._gpu_devices and selected_device_id < len(self._gpu_devices): selected_gpu_name = self._gpu_devices[selected_device_id][1]
-                else: selected_gpu_name = f"GPU {selected_device_id}"
+                if self._gpu_devices and selected_device_id < len(self._gpu_devices):
+                    selected_gpu_name = self._gpu_devices[selected_device_id][1]
+                else:
+                    selected_gpu_name = f"GPU {selected_device_id}"
                 self.log_message(f"尝试使用用户选择的设备: {selected_gpu_name} (ID: {selected_device_id})")
                 try:
                     test_session = ort.InferenceSession(self.MODEL_PATH, providers=['DmlExecutionProvider'], provider_options=[{'device_id': selected_device_id}])
@@ -933,8 +1020,7 @@ class MainWindow(QMainWindow):
                     else: raise Exception(f"GPU ID {selected_device_id} 未成功使用 DirectML")
                     del test_session
                 except Exception as e:
-                    self.log_message(f"GPU ID {selected_device_id} 不可用：{str(e)[:100]}")
-                    self.log_message("回退到 CPU 推理")
+                    self.log_message(f"GPU ID {selected_device_id} 不可用：{str(e)[:100]}，回退到 CPU 推理")
                     providers = ['CPUExecutionProvider']
                     provider_options = [{}]
                     selected_gpu_name = "CPU"
@@ -965,31 +1051,6 @@ class MainWindow(QMainWindow):
             self.log_message(f"模型加载失败：{e}\n{traceback.format_exc()}")
             return False
 
-    def _recreate_onnx_session_for_cpu(self) -> bool:
-        """紧急熔断：销毁当前 GPU Session，重建 CPU Session"""
-        try:
-            if self.onnx_session is not None:
-                del self.onnx_session
-                self.onnx_session = None
-                import gc; gc.collect()
-            available_providers = ort.get_available_providers()
-            if 'CPUExecutionProvider' not in available_providers:
-                self.log_message("[致命错误] CPUExecutionProvider 不可用，无法完成熔断降级！")
-                return False
-            self.log_message("🔄 正在重建 ONNX Session (CPU 模式)...")
-            self.onnx_session = ort.InferenceSession(self.MODEL_PATH, providers=['CPUExecutionProvider'], provider_options=[{}])
-            actual_providers = self.onnx_session.get_providers()
-            if 'CPUExecutionProvider' not in actual_providers:
-                self.log_message("[致命错误] CPU Session 重建失败")
-                return False
-            input_info = self.onnx_session.get_inputs()[0]
-            self.onnx_input_name = input_info.name
-            self.log_message("✅ 熔断成功！已紧急切换至 CPU 模式，程序将继续处理剩余视频")
-            return True
-        except Exception as e:
-            self.log_message(f"[致命错误] 熔断重建 CPU Session 失败：{e}")
-            return False
-
     def select_video(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择视频文件", "", "Video Files (*.mp4 *.avi *.mov *.mkv *.wmv *.flv *.webm *.mpeg *.mpg *.m1v *.m2v *.vob *.ts *.m2ts *.mts *.ps);;所有文件 (*.*)")
         if paths:
@@ -1008,7 +1069,8 @@ class MainWindow(QMainWindow):
                 open(test, 'w').close()
                 os.remove(test)
                 self.log_message("路径验证：具有写入权限，支持中文路径")
-            except Exception as e: QMessageBox.warning(self, "权限警告", f"保存路径可能有问题：{e}")
+            except Exception as e:
+                QMessageBox.warning(self, "权限警告", f"保存路径可能有问题：{e}")
 
     def select_all_classes(self):
         for cb in self.class_checkboxes: cb.setChecked(True)
@@ -1045,29 +1107,31 @@ class MainWindow(QMainWindow):
             if isinstance(item, tuple) and len(item) == 3:
                 frame, frame_idx, annotate_info = item
                 if frame is not None:
-                    if self.roi is not None: cv2.polylines(frame, [self.roi], isClosed=True, color=(0, 255, 0), thickness=2)
+                    frame_copy = frame.copy()
+                    if self.roi is not None:
+                        cv2.polylines(frame_copy, [self.roi], isClosed=True, color=(0, 255, 0), thickness=2)
                     for (x1, y1, x2, y2, class_display, score, is_saved) in annotate_info:
-                        # 触发截图用红色，仅检测到用灰色
                         color = (0, 0, 255) if is_saved else (150, 150, 150)
-                        
-                        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                        cv2.rectangle(frame_copy, (x1, y1), (x2, y2), color, 2)
                         class_en = self.CHINESE_TO_ENGLISH.get(class_display, class_display)
                         text = f"{class_en} {score:.2f}"
                         (text_w, text_h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                        text_x = x1
-                        text_y = y1 - 10 if y1 - 10 > 0 else y1 + text_h + 10
-                        
-                        # 文字背景色也跟随（红色/深灰色）
+                        text_x, text_y = x1, (y1 - 10 if y1 - 10 > 0 else y1 + text_h + 10)
                         bg_color = (0, 0, 255) if is_saved else (100, 100, 100)
-                        cv2.rectangle(frame, (text_x, text_y - text_h - 2), (text_x + text_w + 2, text_y + 2), bg_color, -1)
-                        cv2.putText(frame, text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                    qimg = cv2_to_qimage(frame)
+                        cv2.rectangle(frame_copy, (text_x, text_y - text_h - 2), (text_x + text_w + 2, text_y + 2), bg_color, -1)
+                        cv2.putText(frame_copy, text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                    qimg = cv2_to_qimage(frame_copy)
                     pixmap = QPixmap.fromImage(qimg)
-                    if not pixmap.isNull(): self.preview_label.setPixmap(pixmap.scaled(self.preview_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                    else: self.preview_label.setText("预览图像无效")
-                else: self.preview_label.setText("视频结束")
-        except queue.Empty: pass
-        except Exception as e: self.log_message(f"[预览错误] {e}")
+                    if not pixmap.isNull():
+                        self.preview_label.setPixmap(pixmap.scaled(self.preview_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    else:
+                        self.preview_label.setText("预览图像无效")
+            else:
+                self.preview_label.setText("视频结束")
+        except queue.Empty:
+            pass
+        except Exception as e:
+            self.log_message(f"[预览错误] {e}")
 
     def select_roi(self):
         if not self.file_paths:
@@ -1092,9 +1156,12 @@ class MainWindow(QMainWindow):
                     except: pass
                     self.roi_button.clicked.connect(self.cancel_roi)
                     self.log_message(f"成功设置 ROI，面积：{area:.1f} 像素")
-                else: QMessageBox.warning(self, "ROI 无效", "ROI 面积过小")
-            else: QMessageBox.warning(self, "ROI 无效", "至少需要 3 个点")
-        else: self.log_message("ROI 选择已取消")
+                else:
+                    QMessageBox.warning(self, "ROI 无效", "ROI 面积过小")
+            else:
+                QMessageBox.warning(self, "ROI 无效", "至少需要 3 个点")
+        else:
+            self.log_message("ROI 选择已取消")
 
     def cancel_roi(self):
         self.roi = None
@@ -1106,79 +1173,83 @@ class MainWindow(QMainWindow):
         self.roi_button.clicked.connect(self.select_roi)
         self.log_message("已取消关注区域")
 
-    def _box_iou_simple(self, box1, box2):
+    # ===================== 核心跟踪与状态判断逻辑 =====================
+    def _box_iou_simple(self, box1, box2) -> float:
         x1, y1, x2, y2 = box1
         x1_p, y1_p, x2_p, y2_p = box2
-        inter_x1 = max(x1, x1_p); inter_y1 = max(y1, y1_p)
-        inter_x2 = min(x2, x2_p); inter_y2 = min(y2, y2_p)
+        inter_x1, inter_y1 = max(x1, x1_p), max(y1, y1_p)
+        inter_x2, inter_y2 = min(x2, x2_p), min(y2, y2_p)
         if inter_x2 <= inter_x1 or inter_y2 <= inter_y1: return 0.0
         inter_area = (inter_x2 - inter_x1) * (inter_y2 - inter_y1)
-        area1 = (x2 - x1) * (y2 - y1); area2 = (x2_p - x1_p) * (y2_p - y1_p)
+        area1, area2 = (x2 - x1) * (y2 - y1), (x2_p - x1_p) * (y2_p - y1_p)
         union_area = area1 + area2 - inter_area
         return inter_area / union_area if union_area > 0 else 0.0
 
-    def _is_point_in_roi(self, x, y):
+    def _is_point_in_roi(self, x, y) -> bool:
         if self.roi is None: return True
         try:
             pt = (int(round(x)), int(round(y)))
-            result = cv2.pointPolygonTest(self.roi, pt, measureDist=False)
-            return result >= 0
-        except Exception as e:
-            self.log_message(f"[ROI 安全防护] 检查点出错：{e}")
+            return cv2.pointPolygonTest(self.roi, pt, measureDist=False) >= 0
+        except Exception:
             return True
 
-    def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx):
-
-        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * 25) #时间转为帧数来判断对批量输入时的目标静止超时判定更准
-        expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('frame', 0) > MAX_FRAME_GAP]
+    def _match_tracks(self, current_boxes, prev_tracks, current_frame_idx, video_fps, skip_frames):
+        MAX_FRAME_GAP = int(self.MOVEMENT_STABLE_SECONDS * video_fps) + 10
+        expired_tids = [tid for tid, data in prev_tracks.items() if current_frame_idx - data.get('last_frame', 0) > MAX_FRAME_GAP]
         for tid in expired_tids: del prev_tracks[tid]
-        
-        assigned_tracks = set()
-        results = []
-
-        for box in current_boxes:
-            best_iou = 0; best_tid = None
+        assigned_tids = set()
+        iou_matches = {}
+        for i, box in enumerate(current_boxes):
+            best_iou, best_tid = 0, None
             for tid, data in prev_tracks.items():
-                if tid in assigned_tracks: continue
+                if tid in assigned_tids: continue
                 iou = self._box_iou_simple(box, data['box'])
-                if iou > best_iou: best_iou = iou; best_tid = tid
-                
+                if iou > best_iou: best_iou, best_tid = iou, tid
             if best_iou >= self.TRACK_IOU_THRESHOLD and best_tid is not None:
-                assigned_tracks.add(best_tid)
-                results.append((box, best_tid, False))
+                iou_matches[i] = (best_tid, best_iou)
+                assigned_tids.add(best_tid)
+        for i, box in enumerate(current_boxes):
+            if i in iou_matches: continue
+            cx_curr, cy_curr = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            best_dist, best_tid = float('inf'), None
+            w, h = box[2] - box[0], box[3] - box[1]
+            diag = (w**2 + h**2)**0.5
+            max_allowed_dist = max(diag * skip_frames * self.TRACK_DIST_RATIO, 50.0)
+            for tid, data in prev_tracks.items():
+                if tid in assigned_tids: continue
+                hist_box = data['box']
+                cx_hist, cy_hist = (hist_box[0] + hist_box[2]) / 2, (hist_box[1] + hist_box[3]) / 2
+                dist = ((cx_curr - cx_hist)**2 + (cy_curr - cy_hist)**2)**0.5
+                if dist < max_allowed_dist and dist < best_dist:
+                    best_dist, best_tid = dist, tid
+            if best_tid is not None:
+                iou_matches[i] = (best_tid, 0.0)
+                assigned_tids.add(best_tid)
+        results = []
+        for i, box in enumerate(current_boxes):
+            if i in iou_matches:
+                tid, _ = iou_matches[i]
+                results.append((box, tid, False))
             else:
                 new_tid = f"track_f{current_frame_idx}_{len(results)}"
                 results.append((box, new_tid, True))
-
         return results
-
 
     def _is_target_moving_enhanced(self, track_id, current_box, current_frame_idx, prev_tracks) -> bool:
         prev_data = prev_tracks.get(track_id)
-        if prev_data is None:
-            prev_tracks[track_id] = {'box': current_box, 'frame': current_frame_idx, 'frame_count': 1}
-            return True # 第一次出现，必须截图
-        
-        prev_box = prev_data['box']
-        prev_frame = prev_data.get('frame', current_frame_idx)
-        frame_count = prev_data.get('frame_count', 0) + 1
-        frame_diff = current_frame_idx - prev_frame # 帧号相减判断时间
-        
-        if frame_diff <= 0:
-            return False 
-            
-        # 计算中心点相对位移
-        cx1, cy1 = (prev_box[0] + prev_box[2]) / 2, (prev_box[1] + prev_box[3]) / 2
+        if prev_data is None: return True
+        last_cx, last_cy = prev_data.get('last_cx'), prev_data.get('last_cy')
+        last_frame = prev_data.get('last_frame', current_frame_idx)
+        if last_cx is None or last_cy is None: return True
+        frame_diff = current_frame_idx - last_frame
+        if frame_diff <= 0: return False
         cx2, cy2 = (current_box[0] + current_box[2]) / 2, (current_box[1] + current_box[3]) / 2
-        dx, dy = abs(cx2 - cx1), abs(cy2 - cy1)
-        w_avg = ((current_box[2] - current_box[0]) + (prev_box[2] - prev_box[0])) / 2 + 1e-6
-        h_avg = ((current_box[3] - current_box[1]) + (prev_box[3] - prev_box[1])) / 2 + 1e-6
-        rel_dx, rel_dy = dx / w_avg, dy / h_avg
-        
-        moved = rel_dx > self.MOVEMENT_RELATIVE_THRESHOLD or rel_dy > self.MOVEMENT_RELATIVE_THRESHOLD
-        
-        return moved
+        dx, dy = abs(cx2 - last_cx), abs(cy2 - last_cy)
+        w, h = (current_box[2] - current_box[0]) + 1e-6, (current_box[3] - current_box[1]) + 1e-6
+        rel_dx, rel_dy = dx / w, dy / h
+        return rel_dx > self.MOVEMENT_RELATIVE_THRESHOLD or rel_dy > self.MOVEMENT_RELATIVE_THRESHOLD
 
+    # ===================== 处理流程控制 =====================
     def start_processing(self):
         if not self.file_paths:
             self.log_message("错误：未选择视频文件"); return
@@ -1187,6 +1258,7 @@ class MainWindow(QMainWindow):
         try:
             test = os.path.join(self.save_folder, "test.tmp")
             open(test, 'w').close(); os.remove(test)
+            os.makedirs(self.save_folder, exist_ok=True)
         except Exception as e:
             QMessageBox.critical(self, "路径错误", f"保存路径不可写：{e}"); return
         selected = [self.class_names[i] for i, cb in enumerate(self.class_checkboxes) if cb.isChecked()]
@@ -1198,38 +1270,33 @@ class MainWindow(QMainWindow):
         except ValueError: conf = 0.1
         only_moving = self.only_moving_var.isChecked()
         annotate = self.annotate_var.isChecked()
-        self.paused = False; self.pause_event.clear();self.stopped = False
+        self.paused = False; self.pause_event.clear(); self.stopped = False
         self._processing_finished_normally = False
         with self._paths_lock: self._generated_screenshot_paths.clear()
-        with self._history_lock: self._recent_screenshot_history.clear()
-        self.current_skip_frames = skip_frames 
         self.buttons_signal.emit(False, True, True)
         self.log_message("开始处理...")
-        self.process_thread = threading.Thread(target=self.process_videos,args=(self.file_paths, self.save_folder, selected, skip_frames, only_moving, annotate, conf), daemon=True)
+        self.process_thread = threading.Thread(target=self.process_videos, args=(self.file_paths, self.save_folder, selected, skip_frames, only_moving, annotate, conf), daemon=True)
         self.process_thread.start()
 
     def pause_processing(self):
         self.paused = not self.paused
         if self.paused:
-            self.pause_event.set()  # 设置暂停标志，阻塞等待的线程
+            self.pause_event.set()
             self.pause_button.setText("继续处理"); self.log_message("处理已暂停"); self.update_status("处理已暂停...")
         else:
-            self.pause_event.clear()  # 清除暂停标志，唤醒等待的线程
+            self.pause_event.clear()
             self.pause_button.setText("暂停处理"); self.log_message("处理已继续"); self.update_status("处理中...")
 
     def stop_processing(self):
         if not self.stopped:
-            self.stopped = True; self.paused = False;self.pause_event.set()
+            self.stopped = True; self.paused = False; self.pause_event.set()
             self.log_message("正在停止处理..."); self.update_status("正在停止...")
             while not self.save_queue.empty():
                 try: self.save_queue.get_nowait(); self.save_queue.task_done()
                 except: break
-
             if self.process_thread and self.process_thread.is_alive():
                 self.log_message("等待推理线程结束...")
                 self.process_thread.join(timeout=5.0)
-                if self.process_thread.is_alive():
-                    self.log_message("[警告] 推理线程未能及时退出，强制继续关闭流程")
             self.buttons_signal.emit(True, False, False)
 
     def process_videos(self, file_paths, save_folder, selected_classes, skip_frames, only_moving, annotate_objects, confidence_threshold):
@@ -1241,27 +1308,36 @@ class MainWindow(QMainWindow):
                 with self._progress_lock: self._processing_file_index = file_idx
                 self.current_frame = 0
                 video_info = {'total_frames': 0, 'orig_w': 0, 'orig_h': 0}
+                video_fps = 25.0
                 if PYAV_AVAILABLE:
                     try:
                         c = av.open(file_path); st = c.streams.video[0]
                         video_info['orig_w'] = int(st.codec_context.width or 0)
                         video_info['orig_h'] = int(st.codec_context.height or 0)
                         video_info['total_frames'] = int(st.frames or 0)
+                        try:
+                            if st.average_rate: video_fps = float(st.average_rate)
+                            elif st.guessed_rate: video_fps = float(st.guessed_rate)
+                        except Exception: pass
                         if video_info['total_frames'] <= 0 and c.duration:
                             fps = float(st.average_rate or st.guessed_rate or 25.0)
                             video_info['total_frames'] = int((c.duration / 1000000) * fps)
                         c.close()
-                    except Exception as e: self.log_message(f"[Info] PyAV 获取信息失败: {e}")
+                    except Exception as e:
+                        self.log_message(f"[Info] PyAV 获取信息失败: {e}")
                 if video_info['orig_w'] == 0 or video_info['orig_h'] == 0:
                     cap_probe = cv2.VideoCapture(file_path, cv2.CAP_FFMPEG)
                     if cap_probe.isOpened():
                         video_info['orig_w'] = int(cap_probe.get(cv2.CAP_PROP_FRAME_WIDTH))
                         video_info['orig_h'] = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
                         if video_info['total_frames'] <= 0: video_info['total_frames'] = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT))
+                        fps_cv = cap_probe.get(cv2.CAP_PROP_FPS)
+                        if fps_cv > 0: video_fps = float(fps_cv)
                     cap_probe.release()
                 if video_info['orig_w'] == 0 or video_info['orig_h'] == 0:
                     first_frame, _ = read_first_frame(file_path)
-                    if first_frame is not None: video_info['orig_h'], video_info['orig_w'] = first_frame.shape[:2]
+                    if first_frame is not None:
+                        video_info['orig_h'], video_info['orig_w'] = first_frame.shape[:2]
                     else:
                         self.log_message(f"[Error] 完全无法获取视频信息，跳过: {file_path}")
                         continue
@@ -1269,7 +1345,7 @@ class MainWindow(QMainWindow):
                 self._progress_total = video_info['total_frames'] if video_info['total_frames'] > 0 else 1
                 prev_tracks = {}
                 frame_queue = queue.Queue(maxsize=10)
-                
+
                 def read_frames():
                     frame_idx = 0; preheat_done = False; used_backend = None
                     try:
@@ -1277,52 +1353,12 @@ class MainWindow(QMainWindow):
                             try:
                                 self.log_message(f"[ReadThread] 启动 PyAV 解码: {os.path.basename(file_path)}")
                                 container = av.open(file_path); stream = container.streams.video[0]
-                                # ==================================================================
-                                try:
-                                    # 1. 获取封装格式
-                                    fmt_name = getattr(container.format, 'name', 'Unknown')
-                                    # 2. 获取时长 (PyAV 中 duration 单位通常为微秒)
-                                    duration_us = getattr(container, 'duration', 0) or 0
-                                    duration_sec = duration_us / 1000000.0
-                                    duration_str = f"{int(duration_sec // 60)}m {int(duration_sec % 60)}s" if duration_sec > 0 else "Unknown"
-                                    # 3. 获取视频编码、分辨率
-                                    codec_name = stream.codec_context.name if stream.codec_context else "Unknown"
-                                    width = stream.codec_context.width if stream.codec_context else 0
-                                    height = stream.codec_context.height if stream.codec_context else 0
-                                    resolution = f"{width}x{height}" if width and height else "Unknown"
-                                    # 4. 获取帧率与总帧数
-                                    fps = float(stream.average_rate) if stream.average_rate else (float(stream.guessed_rate) if stream.guessed_rate else 0.0)
-                                    total_frames = stream.frames if stream.frames else 0
-                                    # 如果直接获取的总帧数为 0，尝试通过时长和帧率估算
-                                    if total_frames <= 0:
-                                        try:
-                                            if stream.duration and stream.time_base:
-                                                stream_duration_sec = float(stream.duration * stream.time_base)
-                                                total_frames = int(stream_duration_sec * fps)
-                                            elif duration_sec > 0:
-                                                total_frames = int(duration_sec * fps)
-                                        except Exception:
-                                            pass
-                                    # 格式化总帧数显示，避免显示生硬的 0
-                                    total_frames_str = f"{total_frames}" if total_frames > 0 else "未知(动态解码)"
-                                    # 拼接并输出日志
-                                    video_info_str = (f"格式: {fmt_name} | 时长: {duration_str} | 编码: {codec_name} | "
-                                                    f"分辨率: {resolution} | 帧率: {fps:.2f} fps | 总帧数: {total_frames_str}")
-                                    self.log_message(f"[ReadThread] 视频信息 -> {video_info_str}")
-                                except Exception as info_err:
-                                    self.log_message(f"[ReadThread] 获取视频元信息失败: {info_err}")
-                                # ==================================================================
                                 stream.thread_type = get_thread_type(stream)
-                                is_hevc = False
-                                try:
-                                    codec_name = stream.codec_context.codec.name.lower()
-                                    if 'hevc' in codec_name or 'h265' in codec_name: is_hevc = True
-                                except: pass
+                                is_hevc = 'hevc' in stream.codec_context.codec.name.lower() or 'h265' in stream.codec_context.codec.name.lower()
                                 preheat_target = 15 if is_hevc else 0
                                 for f in pyav_frames(container, stream):
                                     if self.stopped: break
-                                    while self.pause_event.is_set() and not self.stopped:
-                                        self.pause_event.wait(0.1) 
+                                    while self.pause_event.is_set() and not self.stopped: self.pause_event.wait(0.1)
                                     if self.stopped: break
                                     frame_idx += 1
                                     arr = safe_to_bgr(f)
@@ -1330,13 +1366,11 @@ class MainWindow(QMainWindow):
                                     if not preheat_done:
                                         if frame_idx <= preheat_target: continue
                                         preheat_done = True
-                                        self.log_message(f"[ReadThread] PyAV 预热完成 @ Frame {frame_idx}")
                                     if (frame_idx - 1) % skip_frames == 0:
                                         self.current_frame = frame_idx
                                         try: frame_queue.put((arr.copy(), frame_idx), timeout=0.5)
                                         except queue.Full: pass
                                 container.close(); used_backend = "PyAV"
-                                self.log_message(f"[ReadThread] PyAV 结束，共 {frame_idx} 帧")
                             except Exception as pyav_err:
                                 self.log_message(f"[ReadThread] PyAV 异常: {pyav_err}")
                                 try: container.close()
@@ -1345,35 +1379,23 @@ class MainWindow(QMainWindow):
                         if used_backend is None:
                             self.log_message(f"[ReadThread] 启动 OpenCV 解码")
                             cap = cv2.VideoCapture(file_path, cv2.CAP_FFMPEG)
-                            if not cap.isOpened():
-                                self.log_message("[ReadThread] OpenCV 无法打开"); return
-                            fail_count = 0
+                            if not cap.isOpened(): return
                             while cap.isOpened() and not self.stopped:
-                                while self.pause_event.is_set() and not self.stopped:
-                                    self.pause_event.wait(0.1)
-                                if self.stopped: break
+                                while self.pause_event.is_set() and not self.stopped: self.pause_event.wait(0.1)
                                 if self.stopped: break
                                 ret = cap.grab()
-                                if not ret:
-                                    fail_count += 1
-                                    if fail_count > 200: break
-                                    continue
+                                if not ret: continue
                                 ret, frame = cap.retrieve()
                                 if not ret or frame is None: continue
-                                fail_count = 0; frame_idx += 1
-                                if not preheat_done:
-                                    preheat_done = True
-                                    self.log_message(f"[ReadThread] OpenCV 预热完成 @ Frame {frame_idx}")
+                                frame_idx += 1
                                 if (frame_idx - 1) % skip_frames == 0:
                                     self.current_frame = frame_idx
                                     try: frame_queue.put((frame.copy(), frame_idx), timeout=0.5)
                                     except queue.Full: pass
                             cap.release(); used_backend = "OpenCV"
-                            self.log_message(f"[ReadThread] OpenCV 结束，共 {frame_idx} 帧")
                     except Exception as global_err:
-                        self.log_message(f"[ReadThread] 全局错误: {global_err}\n{traceback.format_exc()}")
+                        self.log_message(f"[ReadThread] 全局错误: {global_err}")
                     finally:
-                        self.log_message(f"[ReadThread] 发送结束信号 (Backend: {used_backend})")
                         try: frame_queue.put(None, timeout=2)
                         except queue.Full: pass
 
@@ -1382,47 +1404,35 @@ class MainWindow(QMainWindow):
 
                 batch_frames = []
                 batch_frame_counts = []
-                
                 while True:
                     if self.stopped: break
-                    while self.pause_event.is_set() and not self.stopped:
-                        self.pause_event.wait(0.1)
+                    while self.pause_event.is_set() and not self.stopped: self.pause_event.wait(0.1)
                     if self.stopped: break
-
                     try:
                         item = frame_queue.get(timeout=2)
                         if item is None: break
                     except queue.Empty:
-                        if not reader_thread.is_alive():
-                            self.log_message("[Warning] 读取线程已终止")
-                            break
+                        if not reader_thread.is_alive(): break
                         continue
-                    
                     orig_frame, frame_count = item
                     batch_frames.append(orig_frame)
                     batch_frame_counts.append(frame_count)
-                    
                     with self._progress_lock: self._progress_current = frame_count
-                    
-                    # 当攒够 BATCH_SIZE 帧，触发批量推理（包含熔断机制）
                     if len(batch_frames) >= self.BATCH_SIZE:
                         self._run_batch_inference_onnx(
-                            batch_frames, batch_frame_counts, selected_classes, 
-                            only_moving, annotate_objects, confidence_threshold, 
-                            save_folder, file_path, prev_tracks
+                            batch_frames, batch_frame_counts, selected_classes,
+                            only_moving, annotate_objects, confidence_threshold,
+                            save_folder, file_path, prev_tracks, video_fps, skip_frames
                         )
                         batch_frames.clear()
                         batch_frame_counts.clear()
-                        
-                # 循环结束后，处理最后不足 BATCH_SIZE 的残余帧
                 if batch_frames:
                     self._run_batch_inference_onnx(
-                        batch_frames, batch_frame_counts, selected_classes, 
-                        only_moving, annotate_objects, confidence_threshold, 
-                        save_folder, file_path, prev_tracks
+                        batch_frames, batch_frame_counts, selected_classes,
+                        only_moving, annotate_objects, confidence_threshold,
+                        save_folder, file_path, prev_tracks, video_fps, skip_frames
                     )
                 reader_thread.join(timeout=2)
-                
         except Exception as e:
             self.log_message(f"处理出错：{e}\n{traceback.format_exc()}")
             self.update_status(f"错误：{str(e)}")
@@ -1434,67 +1444,40 @@ class MainWindow(QMainWindow):
             else:
                 self._processing_finished_normally = True
                 self.update_status("所有文件处理完成！")
-
-            if task_file:
-                self.processing_finished_signal.emit(task_file)
+            if task_file: self.processing_finished_signal.emit(task_file)
             else: self.processing_finished_signal.emit("")
 
-
-    def _run_batch_inference_onnx(self, batch_frames, batch_frame_counts, selected_classes, 
-                                  only_moving, annotate_objects, confidence_threshold, 
-                                  save_folder, file_path, prev_tracks):
-        """执行批量 ONNX 推理 (4D 张量)，带 GPU 熔断机制，并逐帧进行后处理、跟踪、保存和预览。"""
+    def _run_batch_inference_onnx(self, batch_frames, batch_frame_counts, selected_classes,
+                                  only_moving, annotate_objects, confidence_threshold,
+                                  save_folder, file_path, prev_tracks, video_fps, skip_frames):
+        """执行单批次推理，并进行后处理、跟踪匹配、状态机截图判断"""
         input_size = self.INFERENCE_SIZE
         batch_4d, scales, dws, dhs = preprocess_batch(batch_frames, input_size)
-        
         start_time = time.time()
         output = None
-        retry_on_cpu = False
-        
         try:
             output = self.onnx_session.run(None, {self.onnx_input_name: batch_4d})
         except Exception as infer_err:
-            err_msg = str(infer_err).lower()
-            is_gpu_crash = any(keyword in err_msg for keyword in [
-                'device lost', 'device removed', 'driver shutting down', 'd3d12', 'directml', 
-                'out of memory', '0x887a0020', 'dxgi', 'cuda error', 'illegal memory', 
-                'unspecified error', 'fail to load', 'session state'
-            ])
-            if is_gpu_crash and not self._force_cpu_mode:
-                self.log_message(f"🚨 [致命错误] 检测到 GPU 硬件掉线/崩溃: {infer_err}")
-                self.log_message("🔄 正在触发熔断机制，紧急切换至 CPU 模式...")
-                self._force_cpu_mode = True
-                if self._recreate_onnx_session_for_cpu():
-                    retry_on_cpu = True
-                else:
-                    self.log_message("[致命错误] 熔断失败，程序将无法继续处理")
-                    return
-            else:
-                self.log_message(f"[Warning] ONNX 批量推理异常: {infer_err}")
-                return
-                
-        if retry_on_cpu:
-            try:
-                output = self.onnx_session.run(None, {self.onnx_input_name: batch_4d})
-                self.log_message(f"✅ 批次 ({len(batch_frames)} 帧) 已通过 CPU 成功重试")
-            except Exception as cpu_err:
-                self.log_message(f"[Error] CPU 重试也失败: {cpu_err}")
-                return
-                
+            self.log_message(f"[Error] ONNX 批量推理异常: {infer_err}")
+            return
         if output is None: return
-        
         inference_time = time.time() - start_time
         with self._stats_lock:
             self._stats['fps'] = len(batch_frames) / (inference_time + 1e-6)
             self.fps_signal.emit(self._stats['fps'])
 
-        # 拆分 4D 输出结果，逐帧进行后处理
+        # 一次性对整个 Batch 进行自适应后处理
+        img_shapes = [f.shape[:2] for f in batch_frames]
+        batch_detections = postprocess_yolo26_batch(
+            output[0], img_shapes, input_size, scales, dws, dhs,
+            conf_thres=confidence_threshold, iou_thres=self.NMS_IOU_THRESHOLD
+        )
+
+        # 遍历 Batch 中的每一帧进行后续逻辑处理
         for i, (orig_frame, frame_count) in enumerate(zip(batch_frames, batch_frame_counts)):
-            single_output = [output[0][i:i+1]] 
-            detections = postprocess_yolo26(
-                single_output, orig_frame.shape, input_size, scales[i], dws[i], dhs[i],
-                conf_thres=confidence_threshold, iou_thres=self.NMS_IOU_THRESHOLD
-            )
+            detections = batch_detections[i]
+
+            # 1. 基础过滤 (类别、ROI)
             filtered_dets = []
             for det in detections:
                 class_name = det['class_name']
@@ -1503,63 +1486,71 @@ class MainWindow(QMainWindow):
                 if self.roi is not None:
                     if not self._is_point_in_roi(cx, cy): continue
                 filtered_dets.append(det)
-            
             preview_annotate_info = []
             targets_to_save = []
-            
-            if filtered_dets:
-                current_boxes = [(det['x1'], det['y1'], det['x2'], det['y2']) for det in filtered_dets]
-                matched_results = self._match_tracks(current_boxes, prev_tracks, frame_count)
-                
-                for idx, (box, track_id, is_new) in enumerate(matched_results):
-                    det = filtered_dets[idx]
-                    x1, y1, x2, y2 = box
-                    class_name = det['class_name']
-                    class_display = det['class_cn']
+            if not filtered_dets:
+                if self._preview_active:
+                    try:
+                        if self._preview_queue.full(): self._preview_queue.get_nowait()
+                        self._preview_queue.put_nowait((orig_frame.copy(), frame_count, []))
+                    except queue.Full: pass
+                continue
 
-                    track_data = prev_tracks.get(track_id, {})
-                    has_been_saved = track_data.get('has_been_saved', False)
+            # 2. 目标跟踪匹配
+            current_boxes = [(det['x1'], det['y1'], det['x2'], det['y2']) for det in filtered_dets]
+            matched_results = self._match_tracks(current_boxes, prev_tracks, frame_count, video_fps, skip_frames)
 
-                    should_save = True
+            # 3. 状态机判断：是否应该触发截图
+            for idx, (box, track_id, is_new) in enumerate(matched_results):
+                det = filtered_dets[idx]
+                x1, y1, x2, y2 = box
+                class_name = det['class_name']
+                class_display = det['class_cn']
+                score = det['score']
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                if track_id not in prev_tracks:
+                    prev_tracks[track_id] = {
+                        'last_cx': cx, 'last_cy': cy, 'last_frame': frame_count,
+                        'last_moved_frame': frame_count, 'box': [x1, y1, x2, y2],
+                        'logged_entry': False, 'logged_still2move': False
+                    }
+                track_state = prev_tracks[track_id]
+                last_seen_frame = track_state.get('last_frame', frame_count)
+                is_new_target = (track_state.get('last_frame') == frame_count and
+                                track_state.get('logged_entry') is False and
+                                track_state.get('logged_still2move') is False)
+                is_reappeared = is_new_target or ((frame_count - last_seen_frame) > (skip_frames + 1))
+                is_in_roi = self._is_point_in_roi(cx, cy)
+                is_moving = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], frame_count, prev_tracks)
+                is_active_trigger = is_moving or not only_moving or is_new_target
+                should_save = False
+                if is_reappeared:
+                    if is_active_trigger: should_save = True
+                    track_state['logged_still2move'] = False
+                    track_state['last_moved_frame'] = frame_count
+                    track_state['logged_entry'] = True if (is_in_roi and is_active_trigger) else False
+                elif not is_in_roi:
+                    track_state['logged_entry'] = False
+                    track_state['logged_still2move'] = False
+                else:
+                    if is_active_trigger and not track_state.get('logged_entry', False):
+                        should_save = True
+                        track_state['logged_entry'] = True
+                    elif is_moving and track_state.get('logged_entry', False):
+                        stable_frames = frame_count - track_state.get('last_moved_frame', frame_count)
+                        stable_seconds = stable_frames / max(1.0, video_fps)
+                        if stable_seconds >= self.MOVEMENT_STABLE_SECONDS and not track_state.get('logged_still2move', False):
+                            should_save = True
+                            track_state['logged_still2move'] = True
+                track_state['last_cx'], track_state['last_cy'] = cx, cy
+                track_state['last_frame'] = frame_count
+                track_state['box'] = [x1, y1, x2, y2]
+                if is_moving: track_state['last_moved_frame'] = frame_count
+                preview_annotate_info.append((x1, y1, x2, y2, class_display, float(score), should_save))
+                if should_save:
+                    targets_to_save.append((x1, y1, x2, y2, class_display, score))
 
-                    if has_been_saved:
-                        should_save = False 
-                    elif only_moving:
-                        # 如果是第一次判定，且勾选了“只对移动目标截图”
-                        should_save = self._is_target_moving_enhanced(track_id, [x1, y1, x2, y2], frame_count, prev_tracks)
-
-                    if should_save:
-                        # 决定截图，立刻给该 Track ID 打上“已截图”的永久标记
-                        if track_id in prev_tracks:
-                            prev_tracks[track_id]['has_been_saved'] = True
-                        else:
-                            prev_tracks[track_id] = {
-                                'box': [x1, y1, x2, y2], 
-                                'frame': frame_count, 
-                                'frame_count': 1, 
-                                'has_been_saved': True # 标记已截图
-                            }
-                        
-                        # 将目标加入待保存列表
-                        targets_to_save.append((x1, y1, x2, y2, class_display, det['score']))
-                    else:
-                        # 如果不截图，也要更新一下它的坐标和帧号，保持跟踪连贯
-                        if track_id in prev_tracks:
-                            prev_tracks[track_id]['box'] = [x1, y1, x2, y2]
-                            prev_tracks[track_id]['frame'] = frame_count
-                            prev_tracks[track_id]['frame_count'] = prev_tracks[track_id].get('frame_count', 0) + 1
-                        else:
-                            prev_tracks[track_id] = {
-                                'box': [x1, y1, x2, y2], 
-                                'frame': frame_count, 
-                                'frame_count': 1, 
-                                'has_been_saved': False
-                            }
-
-                    preview_annotate_info.append((x1, y1, x2, y2, class_display, float(det['score']), should_save))
-                    
-
-                    
+            # 4. 截图入队
             if targets_to_save:
                 video_name = Path(file_path).stem
                 for x1, y1, x2, y2, class_display, score in targets_to_save:
@@ -1591,11 +1582,13 @@ class MainWindow(QMainWindow):
                     except queue.Full:
                         self.log_message(f"[警告] 保存队列已满，丢弃截图: {filename}")
 
+            # 5. 推送到预览队列
             if self._preview_active:
                 try:
                     if self._preview_queue.full(): self._preview_queue.get_nowait()
                     self._preview_queue.put_nowait((orig_frame.copy(), frame_count, preview_annotate_info))
-                except queue.Full: pass
+                except queue.Full:
+                    pass
 
     def _update_progress_bar(self):
         with self._progress_lock:
@@ -1639,7 +1632,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.stopped = True
-        self.pause_event.set()  # 防止关闭窗口时，线程死锁在暂停等待中
+        self.pause_event.set()
         if getattr(self, 'process_thread', None) and self.process_thread.is_alive():
             self.log_message("正在关闭推理线程...")
             self.process_thread.join(timeout=5.0)
@@ -1648,8 +1641,7 @@ class MainWindow(QMainWindow):
             if self.save_thread.is_alive():
                 self.save_thread.join(timeout=2.0)
         except: pass
-            
-        event.accept() 
+        event.accept()
 
     def on_processing_finished(self, task_file_path: str):
         if hasattr(self, '_view_results_button') and self._view_results_button:
@@ -1657,8 +1649,8 @@ class MainWindow(QMainWindow):
         if not task_file_path: return
         self._view_results_button = QPushButton("查看结果")
         self._view_results_button.clicked.connect(lambda: self.launch_result_viewer(task_file_path))
-        right_layout = self.status_label.parentWidget().layout()
-        if right_layout: right_layout.insertWidget(2, self._view_results_button)
+        if hasattr(self, 'right_layout') and self.right_layout:
+            self.right_layout.insertWidget(2, self._view_results_button)
         else: self.log_message("警告：无法定位右侧布局")
 
 def main():
