@@ -44,8 +44,7 @@ model.export(
     imgsz=640,          
     dynamic=True,       # 必须开启，以支持  batch_size批量推理
     simplify=True,      # 优化算子，极大提高 DirectML (GPU) 的兼容性和速度
-    opset=12,           # 推荐 12 或 17，对 DirectML 最友好
-    nms=True            # 【核心关键】：强制在 ONNX 图中嵌入 NMS，输出变为 [1, num_detections, 6]
+    opset=12            # 推荐 12 或 17，对 DirectML 最友好
 )
 print("导出成功！生成了 yolo26x.onnx")
 
