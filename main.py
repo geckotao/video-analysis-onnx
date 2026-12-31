@@ -43,7 +43,6 @@ except ImportError:
 
 # ================= 获取基础路径的辅助函数 =================
 def get_base_dir() -> Path:
-    """判断是打包后的 exe 环境还是 Python 脚本环境，返回对应的基础目录"""
     is_compiled = getattr(sys, 'frozen', False) or "__compiled__" in globals() or "__compiled__" in dir()
     if is_compiled:
         return Path(sys.executable).parent
@@ -61,8 +60,8 @@ VIEWER_EXE_NAME = "viewer.exe"
 # 默认超参数
 DEFAULT_MODEL_PATH = './models/yolo26x.onnx'
 DEFAULT_INFERENCE_SIZE = 640
-DEFAULT_BATCH_SIZE = 1
-DEFAULT_NMS_IOU_THRESHOLD = 0.45 
+DEFAULT_BATCH_SIZE = 8
+DEFAULT_NMS_IOU_THRESHOLD = 0.45
 DEFAULT_TRACK_IOU_THRESHOLD = 0.3
 DEFAULT_TRACK_DIST_RATIO = 0.5
 DEFAULT_MOVEMENT_RELATIVE_THRESHOLD = 0.02
@@ -105,7 +104,6 @@ COLORS_COUNT = len(COLORS)
 
 # ================= PyAV 工具函数 =================
 def is_valid_frame(arr):
-    """检查视频帧是否为有效画面（过滤黑屏、纯色屏、雪花屏等无效帧）"""
     if arr is None or arr.size == 0: return False
     std_val = float(arr.std())
     if std_val <= 5.0: return False
@@ -119,7 +117,6 @@ def is_valid_frame(arr):
     return True
 
 def safe_to_bgr(frame):
-    """安全地将 PyAV 帧转换为 OpenCV 的 BGR 格式 numpy 数组"""
     if frame is None: return None
     for fmt, cvt_code in [("bgr24", None), ("yuv420p", cv2.COLOR_YUV2BGR_I420), ("rgb24", -1)]:
         try:
@@ -132,7 +129,6 @@ def safe_to_bgr(frame):
     return None
 
 def pyav_frames(container, stream):
-    """使用 PyAV 解包并解码视频帧的生成器"""
     it = container.demux(stream)
     while True:
         try:
@@ -145,7 +141,6 @@ def pyav_frames(container, stream):
         for f in frames: yield f
 
 def get_thread_type(stream):
-    """根据编码格式决定解码线程类型"""
     try:
         codec_name = stream.codec_context.codec.name.lower()
         if 'hevc' in codec_name or 'h265' in codec_name: return "NONE"
@@ -153,14 +148,17 @@ def get_thread_type(stream):
     return "AUTO"
 
 def read_first_frame(path, max_try=5000):
-    """读取视频的有效首帧（用于 ROI 选择界面展示）"""
     if PYAV_AVAILABLE:
         c = None
         try:
             c = av.open(path)
             st = c.streams.video[0]
             st.thread_type = get_thread_type(st)
-            is_hevc = 'hevc' in st.codec_context.codec.name.lower() or 'h265' in st.codec_context.codec.name.lower()
+            is_hevc = False
+            try:
+                codec_name = st.codec_context.codec.name.lower()
+                if 'hevc' in codec_name or 'h265' in codec_name: is_hevc = True
+            except: pass
             preheat_frames = 15 if is_hevc else 0
             n = 0
             for f in pyav_frames(c, st):
@@ -169,7 +167,8 @@ def read_first_frame(path, max_try=5000):
                 arr = safe_to_bgr(f)
                 if arr is not None and is_valid_frame(arr): return arr, 'PyAV'
                 if n >= max_try + preheat_frames: break
-        except Exception as e: print(f"[PyAV] 打开失败: {e}")
+        except Exception as e:
+            print(f"[PyAV] 打开失败: {e}")
         finally:
             try:
                 if c is not None: c.close()
@@ -187,7 +186,6 @@ def read_first_frame(path, max_try=5000):
 
 # ================= 辅助函数 =================
 def sanitize_filename(filename: str) -> str:
-    """清理文件名，移除非法字符和多余空格"""
     cleaned = "".join(c for c in filename if unicodedata.category(c) not in ("Cc", "Cf") and c not in FILENAME_INVALID_CHARS)
     cleaned = FILENAME_SANITIZE_REGEX.sub('_', cleaned.strip())
     return cleaned[:100] or "unnamed"
@@ -213,6 +211,7 @@ def preprocess_batch(frames: List[np.ndarray], input_size: int = 640):
         new_w, new_h = int(w * scale), int(h * scale)
         img_resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
+        # 【关键】填充色 114，与 Ultralytics 官方 Letterbox 行为一致
         img_padded = np.full((input_size, input_size, 3), 114, dtype=np.float32)
         dw = (input_size - new_w) // 2
         dh = (input_size - new_h) // 2
@@ -242,10 +241,7 @@ def postprocess_yolo26_batch(output: np.ndarray, img_shapes: List[Tuple[int, int
     batch_size = output.shape[0]
     batch_results = []
 
-    # 自动检测格式：
-    # 标准格式 output 形状为 [batch, 84, 8400]，转置后最后一维是 84
-    # 自带 NMS 格式 output 形状为 [batch, N, 6]，最后一维是 6
-    # 注意：如果 output 是 3D 的，shape[-1] 是最后一维
+    # 自动检测格式
     if output.ndim == 3:
         is_standard_format = (output.shape[1] == 84 and output.shape[2] == 8400)
     else:
@@ -336,7 +332,6 @@ def postprocess_yolo26_batch(output: np.ndarray, img_shapes: List[Tuple[int, int
 
 # ================= GPU 设备选择对话框 =================
 class GPUDeviceDialog(QDialog):
-    """启动时弹出的设备选择对话框，包含 CPU 与 GPU 的测速结果"""
     def __init__(self, parent, gpu_devices: List[Tuple[int, str]], default_idx: int = 0):
         super().__init__(parent)
         self.gpu_devices = gpu_devices
@@ -383,7 +378,6 @@ class GPUDeviceDialog(QDialog):
 
 # ================= 自定义控件 =================
 class ClickableLabel(QLabel):
-    """支持左键点击和右键点击的 QLabel，用于 ROI 绘制"""
     clicked = Signal(QPoint)
     right_clicked = Signal()
 
@@ -394,9 +388,125 @@ class ClickableLabel(QLabel):
             self.right_clicked.emit()
         super().mousePressEvent(event)
 
-class ROIDialog(QDialog):
-    """ROI (关注区域) 多边形选择对话框"""
+# ================= 检测区域（矩形裁剪）对话框 =================
+class CropRectDialog(QDialog):
+    """检测区域（矩形裁剪）选择对话框 - 用于局部放大推理，提升小目标检测率"""
     def __init__(self, parent, frame):
+        super().__init__(parent)
+        self.setWindowTitle("设置检测区域")
+        self.resize(800, 600)
+        self.frame = frame.copy()
+        self.h, self.w = self.frame.shape[:2]
+
+        self.start_pt = None
+        self.end_pt = None
+        self.is_drawing = False
+        self.scale = 1.0
+        self.offset_x = 0
+        self.offset_y = 0
+        self.pixmap = None
+
+        self.image_label = ClickableLabel()
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setStyleSheet("background-color: black;")
+        self.image_label.setMinimumSize(0, 0)
+        self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.image_label.mousePressEvent = self._on_mouse_press
+        self.image_label.mouseMoveEvent = self._on_mouse_move
+        self.image_label.mouseReleaseEvent = self._on_mouse_release
+        self.setMinimumSize(400, 300)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.image_label)
+        btn_layout = QHBoxLayout()
+        self.confirm_btn = QPushButton("确认检测区域")
+        self.reset_btn = QPushButton("重置")
+        self.cancel_btn = QPushButton("取消")
+        self.confirm_btn.clicked.connect(self.accept)
+        self.reset_btn.clicked.connect(self.reset_rect)
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(self.confirm_btn)
+        btn_layout.addWidget(self.reset_btn)
+        btn_layout.addWidget(self.cancel_btn)
+        layout.addLayout(btn_layout)
+        self.update_display()
+
+    def update_display(self):
+        label_rect = self.image_label.contentsRect()
+        label_w, label_h = label_rect.width(), label_rect.height()
+        if label_w <= 1 or label_h <= 1: return
+        self.scale = min(label_w / self.w, label_h / self.h)
+        new_w, new_h = int(self.w * self.scale), int(self.h * self.scale)
+        resized = cv2.resize(self.frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        self.pixmap = QPixmap.fromImage(cv2_to_qimage(resized))
+        self.offset_x = (label_w - new_w) // 2
+        self.offset_y = (label_h - new_h) // 2
+        self.redraw_rect()
+
+    def redraw_rect(self):
+        canvas = QPixmap(self.image_label.contentsRect().size())
+        canvas.fill(Qt.black)
+        painter = QPainter(canvas)
+        painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
+        if self.start_pt and self.end_pt:
+            x1 = int(self.start_pt[0] * self.scale + self.offset_x)
+            y1 = int(self.start_pt[1] * self.scale + self.offset_y)
+            x2 = int(self.end_pt[0] * self.scale + self.offset_x)
+            y2 = int(self.end_pt[1] * self.scale + self.offset_y)
+            pen = QPen(QColor("cyan"), 3, Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(0, 255, 255, 40))
+            painter.drawRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+            painter.setPen(QColor("yellow"))
+            painter.setFont(QFont("Microsoft YaHei", 10, QFont.Bold))
+            w_img = abs(self.end_pt[0] - self.start_pt[0])
+            h_img = abs(self.end_pt[1] - self.start_pt[1])
+            painter.drawText(min(x1, x2) + 5, min(y1, y2) - 5, f"检测区域: {int(w_img)}x{int(h_img)}")
+        painter.end()
+        self.image_label.setPixmap(canvas)
+
+    def _get_img_coords(self, pos):
+        return ((pos.x() - self.offset_x) / self.scale, (pos.y() - self.offset_y) / self.scale)
+
+    def _on_mouse_press(self, event):
+        if event.button() == Qt.LeftButton:
+            self.start_pt = self._get_img_coords(event.position().toPoint())
+            self.end_pt = self.start_pt
+            self.is_drawing = True
+        elif event.button() == Qt.RightButton:
+            self.reset_rect()
+
+    def _on_mouse_move(self, event):
+        if self.is_drawing:
+            self.end_pt = self._get_img_coords(event.position().toPoint())
+            self.redraw_rect()
+
+    def _on_mouse_release(self, event):
+        if event.button() == Qt.LeftButton:
+            self.is_drawing = False
+
+    def reset_rect(self):
+        self.start_pt = None
+        self.end_pt = None
+        self.redraw_rect()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(50, self.update_display)
+
+    def get_crop_rect(self):
+        if not self.start_pt or not self.end_pt: return None
+        x1 = int(min(self.start_pt[0], self.end_pt[0]))
+        y1 = int(min(self.start_pt[1], self.end_pt[1]))
+        x2 = int(max(self.start_pt[0], self.end_pt[0]))
+        y2 = int(max(self.start_pt[1], self.end_pt[1]))
+        if (x2 - x1) < 100 or (y2 - y1) < 100: return None
+        return (x1, y1, x2, y2)
+
+# ================= 关注区域 (ROI) 多边形选择对话框 =================
+class ROIDialog(QDialog):
+    """关注区域 (ROI) 多边形选择对话框 - 用于输出端的结果过滤"""
+    def __init__(self, parent, frame, crop_rect=None):
         super().__init__(parent)
         self.setWindowTitle("选择关注区域 (ROI)")
         self.resize(800, 600)
@@ -407,16 +517,14 @@ class ROIDialog(QDialog):
         self.offset_x = 0
         self.offset_y = 0
         self.pixmap = None
-        self._painting = False
-        self._resize_timer = QTimer()
-        self._resize_timer.setSingleShot(True)
-        self._resize_timer.timeout.connect(self.update_display)
+        self.crop_rect = crop_rect
 
         self.image_label = ClickableLabel()
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setStyleSheet("background-color: black;")
         self.image_label.clicked.connect(self._on_image_click)
         self.image_label.right_clicked.connect(self._on_image_right_click)
+        self.image_label.setMinimumSize(0, 0)
         self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setMinimumSize(400, 300)
 
@@ -436,58 +544,64 @@ class ROIDialog(QDialog):
         self.update_display()
 
     def update_display(self):
-        if self._painting: return
-        self._painting = True
-        try:
-            label_rect = self.image_label.contentsRect()
-            label_w, label_h = label_rect.width(), label_rect.height()
-            if label_w <= 1 or label_h <= 1: return
-            scale_w = label_w / self.w
-            scale_h = label_h / self.h
-            self.scale = min(scale_w, scale_h)
-            new_w = int(self.w * self.scale)
-            new_h = int(self.h * self.scale)
-            resized = cv2.resize(self.frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
-            self.pixmap = QPixmap.fromImage(cv2_to_qimage(resized))
-            self.offset_x = (label_w - new_w) // 2
-            self.offset_y = (label_h - new_h) // 2
-            canvas = QPixmap(label_w, label_h)
-            canvas.fill(Qt.black)
-            painter = QPainter(canvas)
-            painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
-            painter.end()
-            self.image_label.setPixmap(canvas)
-            self.redraw_roi()
-        finally:
-            self._painting = False
+        label_rect = self.image_label.contentsRect()
+        label_w, label_h = label_rect.width(), label_rect.height()
+        if label_w <= 1 or label_h <= 1: return
+        scale_w = label_w / self.w
+        scale_h = label_h / self.h
+        self.scale = min(scale_w, scale_h)
+        new_w = int(self.w * self.scale)
+        new_h = int(self.h * self.scale)
+        resized = cv2.resize(self.frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        qimg = cv2_to_qimage(resized)
+        self.pixmap = QPixmap.fromImage(qimg)
+        self.offset_x = (label_w - new_w) // 2
+        self.offset_y = (label_h - new_h) // 2
+        canvas = QPixmap(label_w, label_h)
+        canvas.fill(Qt.black)
+        painter = QPainter(canvas)
+        painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
+        painter.end()
+        self.image_label.setPixmap(canvas)
+        self.redraw_roi()
 
     def redraw_roi(self):
-        if self._painting or not hasattr(self, 'pixmap') or self.pixmap.isNull(): return
-        self._painting = True
-        try:
-            label_rect = self.image_label.contentsRect()
-            canvas = QPixmap(label_rect.width(), label_rect.height())
-            canvas.fill(Qt.black)
-            painter = QPainter(canvas)
-            painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
-            if len(self.points_orig) >= 1:
-                points_on_label = [QPoint(int(x * self.scale + self.offset_x), int(y * self.scale + self.offset_y)) for x, y in self.points_orig]
-                pen = QPen(QColor("lime"), 2)
+        if not hasattr(self, 'pixmap') or self.pixmap.isNull(): return
+        label_rect = self.image_label.contentsRect()
+        canvas = QPixmap(label_rect.width(), label_rect.height())
+        canvas.fill(Qt.black)
+        painter = QPainter(canvas)
+        painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
+        # 绘制检测区域（青色虚线矩形）
+        if self.crop_rect is not None:
+            x1, y1, x2, y2 = self.crop_rect
+            lx1 = int(x1 * self.scale + self.offset_x)
+            ly1 = int(y1 * self.scale + self.offset_y)
+            lx2 = int(x2 * self.scale + self.offset_x)
+            ly2 = int(y2 * self.scale + self.offset_y)
+            pen = QPen(QColor("cyan"), 2, Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(0, 255, 255, 30))
+            painter.drawRect(lx1, ly1, lx2 - lx1, ly2 - ly1)
+            painter.setPen(QColor("cyan"))
+            painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+            painter.drawText(lx1 + 5, ly1 - 5, "检测区域")
+        if len(self.points_orig) >= 1:
+            points_on_label = [QPoint(int(x * self.scale + self.offset_x), int(y * self.scale + self.offset_y)) for x, y in self.points_orig]
+            pen = QPen(QColor("lime"), 2)
+            painter.setPen(pen)
+            for i in range(len(points_on_label) - 1):
+                painter.drawLine(points_on_label[i], points_on_label[i + 1])
+            if len(points_on_label) >= 3:
+                pen.setStyle(Qt.DashLine)
                 painter.setPen(pen)
-                for i in range(len(points_on_label) - 1):
-                    painter.drawLine(points_on_label[i], points_on_label[i + 1])
-                if len(points_on_label) >= 3:
-                    pen.setStyle(Qt.DashLine)
-                    painter.setPen(pen)
-                    painter.drawLine(points_on_label[-1], points_on_label[0])
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QColor("red"))
-                for pt in points_on_label:
-                    painter.drawEllipse(pt, 4, 4)
-            painter.end()
-            self.image_label.setPixmap(canvas)
-        finally:
-            self._painting = False
+                painter.drawLine(points_on_label[-1], points_on_label[0])
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("red"))
+            for pt in points_on_label:
+                painter.drawEllipse(pt, 4, 4)
+        painter.end()
+        self.image_label.setPixmap(canvas)
 
     def _on_image_click(self, pos: QPoint):
         x_img = (pos.x() - self.offset_x) / self.scale
@@ -503,18 +617,13 @@ class ROIDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, '_resize_timer'):
-            self._resize_timer.stop()
-        self._resize_timer = QTimer(self)
-        self._resize_timer.setSingleShot(True)
-        self._resize_timer.timeout.connect(self.update_display)
-        self._resize_timer.start(100)
+        QTimer.singleShot(50, self.update_display)
 
     def reset(self):
         self.points_orig.clear()
         self.redraw_roi()
 
-    def get_roi(self) -> Optional[np.ndarray]:
+    def get_roi(self):
         if len(self.points_orig) < 3: return None
         return np.array([(int(round(x)), int(round(y))) for x, y in self.points_orig], dtype=np.int32)
 
@@ -532,7 +641,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("视频目标检测截图工具（onnx模型版）V3.0 by geckotao")
+        self.setWindowTitle("视频目标检测截图工具（onnx模型版）V3.1 by geckotao")
         self.resize(1200, 800)
         if ICON_PATH.exists(): self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.class_names = {i: name for i, name in enumerate(COCO_CLASSES)}
@@ -556,6 +665,7 @@ class MainWindow(QMainWindow):
         self.file_paths = []
         self.save_folder = ""
         self.roi = None
+        self.crop_rect = None  #检测区域
         self._processing_finished_normally = False
         self._generated_screenshot_paths = []
 
@@ -563,6 +673,8 @@ class MainWindow(QMainWindow):
         self._stats_lock = threading.Lock()
         self._paths_lock = threading.Lock()
         self._progress_lock = threading.Lock()
+
+        # 统计数据
         self._stats = {'fps': 0.0, 'total_targets': 0, 'targets_by_class': {}}
         self._progress_current = 0
         self._progress_total = 1
@@ -753,7 +865,7 @@ class MainWindow(QMainWindow):
             self.log_message("程序初始化完成")
         else:
             self.update_status("模型加载失败，请检查配置或重启程序")
-            QMessageBox.critical(self, "模型加载失败", "YOLO26 ONNX 模型加载失败，请检查：\n1. 模型文件路径是否正确\n2. onnxruntime 是否安装\n3. DirectML 依赖是否完整")
+            QMessageBox.critical(self, "模型加载失败", "YOLO模型加载失败，请检查：\n1. 模型文件路径是否正确\n2. onnxruntime 是否安装\n3. DirectML 依赖是否完整")
             self.buttons_signal.emit(False, False, False)
 
     def setup_ui(self):
@@ -826,6 +938,18 @@ class MainWindow(QMainWindow):
         self.annotate_var = QCheckBox("在截图中标注目标")
         options_layout.addWidget(self.only_moving_var, 2, 0)
         options_layout.addWidget(self.annotate_var, 2, 1)
+
+        # ① 检测区域（矩形裁剪）
+        crop_layout = QHBoxLayout()
+        self.crop_button = QPushButton("设置检测区域")
+        self.crop_button.clicked.connect(self.select_crop_rect)
+        self.crop_label = QLabel("未设置(全图检测)")
+        self.crop_label.setStyleSheet("color: gray;")
+        crop_layout.addWidget(self.crop_button)
+        crop_layout.addWidget(self.crop_label)
+        options_layout.addLayout(crop_layout, 3, 0)
+
+        # ② 关注区域 ROI（多边形）
         roi_layout = QHBoxLayout()
         self.roi_button = QPushButton("选取关注区域")
         self.roi_button.clicked.connect(self.select_roi)
@@ -833,7 +957,8 @@ class MainWindow(QMainWindow):
         self.roi_label.setStyleSheet("color: gray;")
         roi_layout.addWidget(self.roi_button)
         roi_layout.addWidget(self.roi_label)
-        options_layout.addLayout(roi_layout, 3, 0)
+        options_layout.addLayout(roi_layout, 4, 0)
+
         preview_layout = QHBoxLayout()
         self.preview_button = QPushButton("开启实时预览")
         self.preview_button.clicked.connect(self.toggle_preview)
@@ -841,7 +966,8 @@ class MainWindow(QMainWindow):
         self.preview_status.setStyleSheet("color: gray;")
         preview_layout.addWidget(self.preview_button)
         preview_layout.addWidget(self.preview_status)
-        options_layout.addLayout(preview_layout, 3, 1)
+        options_layout.addLayout(preview_layout, 4, 1)
+
         options_group.setLayout(options_layout)
         left_layout.addWidget(options_group)
 
@@ -887,7 +1013,7 @@ class MainWindow(QMainWindow):
         self.log_text.setReadOnly(True)
         log_layout.addWidget(self.log_text)
         right_layout.addWidget(log_group)
-        preview_group = QGroupBox("实时预览")
+        preview_group = QGroupBox("实时预览（青色=检测区域 绿色=关注区域ROI）")
         preview_layout_widget = QVBoxLayout(preview_group)
         self.preview_label = QLabel("无实时预览画面")
         self.preview_label.setAlignment(Qt.AlignCenter)
@@ -1108,6 +1234,13 @@ class MainWindow(QMainWindow):
                 frame, frame_idx, annotate_info = item
                 if frame is not None:
                     frame_copy = frame.copy()
+                    # 绘制检测区域（青色矩形）
+                    if self.crop_rect is not None:
+                        x1, y1, x2, y2 = self.crop_rect
+                        cv2.rectangle(frame_copy, (x1, y1), (x2, y2), (255, 255, 0), 2)
+                        cv2.putText(frame_copy, "Detection Zone", (x1, y1 - 8),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+                    # 绘制关注区域 ROI（绿色多边形）
                     if self.roi is not None:
                         cv2.polylines(frame_copy, [self.roi], isClosed=True, color=(0, 255, 0), thickness=2)
                     for (x1, y1, x2, y2, class_display, score, is_saved) in annotate_info:
@@ -1133,6 +1266,41 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.log_message(f"[预览错误] {e}")
 
+    def select_crop_rect(self):
+        if not self.file_paths:
+            self.log_message("错误：请先选择视频文件"); return
+        frame, backend = read_first_frame(self.file_paths[0])
+        if frame is None:
+            self.log_message("错误：无法读取视频有效首帧"); return
+        self.log_message(f"检测区域首帧读取成功（后端: {backend}）")
+        dialog = CropRectDialog(self, frame)
+        if dialog.exec():
+            rect = dialog.get_crop_rect()
+            if rect:
+                self.crop_rect = rect
+                x1, y1, x2, y2 = rect
+                self.crop_label.setText(f"已设置: [{x1},{y1}]-[{x2},{y2}]")
+                self.crop_label.setStyleSheet("color: cyan; font-weight: bold;")
+                self.crop_button.setText("取消检测区域")
+                try: self.crop_button.clicked.disconnect()
+                except: pass
+                self.crop_button.clicked.connect(self.cancel_crop_rect)
+                self.log_message(f"✅ 已设置检测区域: {rect}，将局部放大送入模型，小目标检测率将提升！")
+            else:
+                QMessageBox.warning(self, "无效", "检测区域太小（至少 100x100 像素）")
+        else:
+            self.log_message("检测区域选择已取消")
+
+    def cancel_crop_rect(self):
+        self.crop_rect = None
+        self.crop_label.setText("未设置(全图检测)")
+        self.crop_label.setStyleSheet("color: gray;")
+        self.crop_button.setText("设置检测区域")
+        try: self.crop_button.clicked.disconnect()
+        except: pass
+        self.crop_button.clicked.connect(self.select_crop_rect)
+        self.log_message("已取消检测区域，恢复全图检测")
+
     def select_roi(self):
         if not self.file_paths:
             self.log_message("错误：请先选择视频文件")
@@ -1142,7 +1310,7 @@ class MainWindow(QMainWindow):
             self.log_message("错误：无法读取视频有效首帧")
             return
         self.log_message(f"ROI 首帧读取成功（后端: {backend}）")
-        dialog = ROIDialog(self, frame)
+        dialog = ROIDialog(self, frame, crop_rect=self.crop_rect)  # 传入 crop_rect
         if dialog.exec():
             roi = dialog.get_roi()
             if roi is not None and len(roi) >= 3:
@@ -1151,7 +1319,7 @@ class MainWindow(QMainWindow):
                     self.roi = roi
                     self.roi_label.setText("关注区域已设置")
                     self.roi_label.setStyleSheet("color: orange;")
-                    self.roi_button.setText("取消选取")
+                    self.roi_button.setText("取消关注区域")
                     try: self.roi_button.clicked.disconnect()
                     except: pass
                     self.roi_button.clicked.connect(self.cancel_roi)
@@ -1353,8 +1521,30 @@ class MainWindow(QMainWindow):
                             try:
                                 self.log_message(f"[ReadThread] 启动 PyAV 解码: {os.path.basename(file_path)}")
                                 container = av.open(file_path); stream = container.streams.video[0]
+                                try:
+                                    fmt_name = getattr(container.format, 'name', 'Unknown')
+                                    duration_us = getattr(container, 'duration', 0) or 0
+                                    duration_sec = duration_us / 1000000.0
+                                    duration_str = f"{int(duration_sec // 60)}m {int(duration_sec % 60)}s" if duration_sec > 0 else "Unknown"
+                                    codec_name = stream.codec_context.name if stream.codec_context else "Unknown"
+                                    width = stream.codec_context.width if stream.codec_context else 0
+                                    height = stream.codec_context.height if stream.codec_context else 0
+                                    resolution = f"{width}x{height}" if width and height else "Unknown"
+                                    fps_meta = float(stream.average_rate) if stream.average_rate else (float(stream.guessed_rate) if stream.guessed_rate else 0.0)
+                                    total_frames_meta = stream.frames if stream.frames else 0
+                                    if total_frames_meta <= 0 and duration_sec > 0: total_frames_meta = int(duration_sec * fps_meta)
+                                    total_frames_str = f"{total_frames_meta}" if total_frames_meta > 0 else "未知(动态解码)"
+                                    video_info_str = (f"格式: {fmt_name} | 时长: {duration_str} | 编码: {codec_name} | "
+                                                    f"分辨率: {resolution} | 帧率: {fps_meta:.2f} fps | 总帧数: {total_frames_str}")
+                                    self.log_message(f"[ReadThread] 视频信息 -> {video_info_str}")
+                                except Exception as info_err:
+                                    self.log_message(f"[ReadThread] 获取视频元信息失败: {info_err}")
                                 stream.thread_type = get_thread_type(stream)
-                                is_hevc = 'hevc' in stream.codec_context.codec.name.lower() or 'h265' in stream.codec_context.codec.name.lower()
+                                is_hevc = False
+                                try:
+                                    codec_name = stream.codec_context.codec.name.lower()
+                                    if 'hevc' in codec_name or 'h265' in codec_name: is_hevc = True
+                                except: pass
                                 preheat_target = 15 if is_hevc else 0
                                 for f in pyav_frames(container, stream):
                                     if self.stopped: break
@@ -1450,9 +1640,25 @@ class MainWindow(QMainWindow):
     def _run_batch_inference_onnx(self, batch_frames, batch_frame_counts, selected_classes,
                                   only_moving, annotate_objects, confidence_threshold,
                                   save_folder, file_path, prev_tracks, video_fps, skip_frames):
-        """执行单批次推理，并进行后处理、跟踪匹配、状态机截图判断"""
+        """
+        执行单批次推理，并进行后处理、跟踪匹配、状态机截图判断
+        支持 V3.1 的 crop_rect 检测区域裁剪功能
+        """
         input_size = self.INFERENCE_SIZE
-        batch_4d, scales, dws, dhs = preprocess_batch(batch_frames, input_size)
+
+        # 检测区域裁剪（输入端局部放大）
+        frames_to_preprocess = []
+        for frame in batch_frames:
+            if self.crop_rect:
+                x1, y1, x2, y2 = self.crop_rect
+                h, w = frame.shape[:2]
+                cx1, cy1 = max(0, x1), max(0, y1)
+                cx2, cy2 = min(w, x2), min(h, y2)
+                if cx2 > cx1 and cy2 > cy1:
+                    frame = frame[cy1:cy2, cx1:cx2]
+            frames_to_preprocess.append(frame)
+
+        batch_4d, scales, dws, dhs = preprocess_batch(frames_to_preprocess, input_size)
         start_time = time.time()
         output = None
         try:
@@ -1466,8 +1672,8 @@ class MainWindow(QMainWindow):
             self._stats['fps'] = len(batch_frames) / (inference_time + 1e-6)
             self.fps_signal.emit(self._stats['fps'])
 
-        # 一次性对整个 Batch 进行自适应后处理
-        img_shapes = [f.shape[:2] for f in batch_frames]
+        # 一次性对整个 Batch 进行自适应后处理，保留 batch_size>1 的加速
+        img_shapes = [f.shape[:2] for f in frames_to_preprocess]
         batch_detections = postprocess_yolo26_batch(
             output[0], img_shapes, input_size, scales, dws, dhs,
             conf_thres=confidence_threshold, iou_thres=self.NMS_IOU_THRESHOLD
@@ -1475,7 +1681,16 @@ class MainWindow(QMainWindow):
 
         # 遍历 Batch 中的每一帧进行后续逻辑处理
         for i, (orig_frame, frame_count) in enumerate(zip(batch_frames, batch_frame_counts)):
-            detections = batch_detections[i]
+            detections = batch_detections[i]  # 取出当前帧的检测结果
+
+            # 坐标还原（把裁剪偏移加回去）
+            if self.crop_rect and detections:
+                cx1, cy1, _, _ = self.crop_rect
+                for det in detections:
+                    det['x1'] += cx1
+                    det['y1'] += cy1
+                    det['x2'] += cx1
+                    det['y2'] += cy1
 
             # 1. 基础过滤 (类别、ROI)
             filtered_dets = []
@@ -1665,7 +1880,7 @@ def main():
     painter.setFont(QFont("Microsoft YaHei", 16, QFont.Bold))
     painter.drawText(QRect(0, 40, 400, 40), Qt.AlignCenter, "视频目标检测截图工具")
     painter.setFont(QFont("Microsoft YaHei", 10))
-    painter.drawText(QRect(0, 90, 400, 30), Qt.AlignCenter, "V3.0 by geckotao")
+    painter.drawText(QRect(0, 90, 400, 30), Qt.AlignCenter, "V3.1 by geckotao")
     painter.setPen(QColor(220, 50, 47))
     painter.drawText(QRect(0, 130, 400, 30), Qt.AlignCenter, "⏳ 程序初始化中...")
     painter.end()
