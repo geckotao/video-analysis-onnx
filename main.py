@@ -1,6 +1,5 @@
-# -*- coding: utf-8 -*-
-update = "2026-12-28"
-
+# -- coding: utf-8 --
+update = "2027-01-01"
 import sys
 import os
 import cv2
@@ -66,7 +65,6 @@ DEFAULT_TRACK_IOU_THRESHOLD = 0.3
 DEFAULT_TRACK_DIST_RATIO = 0.5
 DEFAULT_MOVEMENT_RELATIVE_THRESHOLD = 0.02
 DEFAULT_MOVEMENT_STABLE_SECONDS = 5.0
-
 FILENAME_SANITIZE_REGEX = re.compile(r'\s+')
 FILENAME_INVALID_CHARS = r'<>:"/|?*'
 
@@ -191,7 +189,7 @@ def sanitize_filename(filename: str) -> str:
     return cleaned[:100] or "unnamed"
 
 def cv2_to_qimage(cv_img: np.ndarray) -> QImage:
-    """将 OpenCV 的 BGR 图像转换为 Qt 的 QImage 格式（使用 .copy() 防止底层数据被回收）"""
+    """将 OpenCV 的 BGR 图像转换为 Qt 的 QImage 格式"""
     if cv_img is None or cv_img.size == 0: return QImage()
     rgb_image = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
     h, w, ch = rgb_image.shape
@@ -199,10 +197,7 @@ def cv2_to_qimage(cv_img: np.ndarray) -> QImage:
     return QImage(rgb_image.data.tobytes(), w, h, bytes_per_line, QImage.Format_RGB888).copy()
 
 def preprocess_batch(frames: List[np.ndarray], input_size: int = 640):
-    """
-    YOLO 图像预处理：Letterbox 缩放与填充
-    保持原图宽高比，不足部分用灰色(114)填充，并转换为模型需要的 NCHW 格式
-    """
+    """YOLO 图像预处理：Letterbox 缩放与填充"""
     batch_tensors = []
     scales, dws, dhs = [], [], []
     for img in frames:
@@ -210,19 +205,16 @@ def preprocess_batch(frames: List[np.ndarray], input_size: int = 640):
         scale = min(input_size / w, input_size / h)
         new_w, new_h = int(w * scale), int(h * scale)
         img_resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-
-        # 【关键】填充色 114，与 Ultralytics 官方 Letterbox 行为一致
+        
         img_padded = np.full((input_size, input_size, 3), 114, dtype=np.float32)
         dw = (input_size - new_w) // 2
         dh = (input_size - new_h) // 2
         img_padded[dh:dh+new_h, dw:dw+new_w, :] = img_resized
-
         img_tensor = np.transpose(img_padded / 255.0, (2, 0, 1))
         batch_tensors.append(img_tensor)
         scales.append(scale)
         dws.append(dw)
         dhs.append(dh)
-
     batch_4d = np.stack(batch_tensors, axis=0).astype(np.float32)
     batch_4d = np.ascontiguousarray(batch_4d)
     return batch_4d, scales, dws, dhs
@@ -232,60 +224,46 @@ def postprocess_yolo26_batch(output: np.ndarray, img_shapes: List[Tuple[int, int
                              input_size: int, scales: List[float], dws: List[float], dhs: List[float],
                              conf_thres: float = 0.1,
                              iou_thres: float = DEFAULT_NMS_IOU_THRESHOLD) -> List[List[Dict[str, Any]]]:
-    """
-    自适应批量后处理函数
-    自动兼容两种输出格式：
-    1. [batch, 84, 8400]  (标准 YOLOv8/v11 格式：需要外部 NMS)
-    2. [batch, N, 6]      (自带 NMS 的格式: x1, y1, x2, y2, score, class_id)
-    """
+    """自适应批量后处理函数"""
     batch_size = output.shape[0]
     batch_results = []
-
-    # 自动检测格式
+    
     if output.ndim == 3:
         is_standard_format = (output.shape[1] == 84 and output.shape[2] == 8400)
     else:
         is_standard_format = False
-
+        
     for b in range(batch_size):
         img_h, img_w = img_shapes[b]
         scale = scales[b]
         dw = dws[b]
         dh = dhs[b]
-
         frame_dets = []
-
+        
         if is_standard_format:
-            # ================= 格式 A: [84, 8400] 标准 YOLO 格式 =================
-            predictions = output[b].T  # 转置为 [8400, 84]
+            predictions = output[b].T
             boxes_xywh = predictions[:, :4]
             class_probs = predictions[:, 4:]
-
             scores = class_probs.max(axis=1)
             class_ids = class_probs.argmax(axis=1)
-
             valid_mask = scores > conf_thres
             b_boxes_xywh = boxes_xywh[valid_mask]
             b_scores = scores[valid_mask]
             b_class_ids = class_ids[valid_mask]
-
             if len(b_boxes_xywh) > 0:
                 x1 = b_boxes_xywh[:, 0] - b_boxes_xywh[:, 2] / 2
                 y1 = b_boxes_xywh[:, 1] - b_boxes_xywh[:, 3] / 2
                 x2 = b_boxes_xywh[:, 0] + b_boxes_xywh[:, 2] / 2
                 y2 = b_boxes_xywh[:, 1] + b_boxes_xywh[:, 3] / 2
-
                 x1 = np.clip((x1 - dw) / scale, 0, img_w)
                 y1 = np.clip((y1 - dh) / scale, 0, img_h)
                 x2 = np.clip((x2 - dw) / scale, 0, img_w)
                 y2 = np.clip((y2 - dh) / scale, 0, img_h)
-
                 boxes_for_nms = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
                 indices = cv2.dnn.NMSBoxes(
                     bboxes=boxes_for_nms, scores=b_scores.tolist(),
                     score_threshold=conf_thres, nms_threshold=iou_thres
                 )
-
                 if indices is not None and len(indices) > 0:
                     keep = indices.flatten()
                     for i in keep:
@@ -297,37 +275,24 @@ def postprocess_yolo26_batch(output: np.ndarray, img_shapes: List[Tuple[int, int
                             'class_cn': COCO_CLASS_MAPPING.get(cname, cname)
                         })
         else:
-            # ================= 格式 B: [N, 6] 自带 NMS 格式 (YOLO26 默认) =================
-            predictions = output[b]  # 形状为 [N, 6]
+            predictions = output[b]
             for pred in predictions:
                 x1_onnx, y1_onnx, x2_onnx, y2_onnx, score, class_id = pred
-
-                # 过滤低置信度和被 NMS 抑制的框 (class_id == -1 通常表示无效框)
-                if score < conf_thres or class_id < 0:
-                    continue
-
-                # 坐标还原到原图尺寸
+                if score < conf_thres or class_id < 0: continue
                 orig_x1 = np.clip((x1_onnx - dw) / scale, 0, img_w)
                 orig_y1 = np.clip((y1_onnx - dh) / scale, 0, img_h)
                 orig_x2 = np.clip((x2_onnx - dw) / scale, 0, img_w)
                 orig_y2 = np.clip((y2_onnx - dh) / scale, 0, img_h)
-
-                # 过滤面积为 0 的无效框
-                if orig_x2 <= orig_x1 or orig_y2 <= orig_y1:
-                    continue
-
+                if orig_x2 <= orig_x1 or orig_y2 <= orig_y1: continue
                 cid = int(class_id)
                 cname = COCO_CLASSES[cid] if 0 <= cid < len(COCO_CLASSES) else 'unknown'
-
                 frame_dets.append({
                     'x1': int(orig_x1), 'y1': int(orig_y1),
                     'x2': int(orig_x2), 'y2': int(orig_y2),
                     'score': float(score), 'class_id': cid, 'class_name': cname,
                     'class_cn': COCO_CLASS_MAPPING.get(cname, cname)
                 })
-
         batch_results.append(frame_dets)
-
     return batch_results
 
 # ================= GPU 设备选择对话框 =================
@@ -380,7 +345,6 @@ class GPUDeviceDialog(QDialog):
 class ClickableLabel(QLabel):
     clicked = Signal(QPoint)
     right_clicked = Signal()
-
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(event.position().toPoint())
@@ -390,14 +354,12 @@ class ClickableLabel(QLabel):
 
 # ================= 检测区域（矩形裁剪）对话框 =================
 class CropRectDialog(QDialog):
-    """检测区域（矩形裁剪）选择对话框 - 用于局部放大推理，提升小目标检测率"""
     def __init__(self, parent, frame):
         super().__init__(parent)
         self.setWindowTitle("设置检测区域")
         self.resize(800, 600)
         self.frame = frame.copy()
         self.h, self.w = self.frame.shape[:2]
-
         self.start_pt = None
         self.end_pt = None
         self.is_drawing = False
@@ -503,9 +465,112 @@ class CropRectDialog(QDialog):
         if (x2 - x1) < 100 or (y2 - y1) < 100: return None
         return (x1, y1, x2, y2)
 
+# ================= 更多设置 (set.ini) 修改对话框 =================
+class SettingsDialog(QDialog):
+    """set.ini 参数修改对话框：确认后写入配置文件并立即生效，取消则保持原参数"""
+    def __init__(self, parent: QWidget, current: Dict[str, Any], allow_model_change: bool = True):
+        super().__init__(parent)
+        self.setWindowTitle("更多设置 - 修改 set.ini（保存后立即生效，无需重启）")
+        self.setMinimumWidth(620)
+        self._values: Optional[Dict[str, Any]] = None
+
+        layout = QVBoxLayout(self)
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+
+        # 模型路径单独一行（带浏览按钮）
+        self.model_path_edit = QLineEdit(str(current['model_path']))
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_path_edit)
+        browse_btn = QPushButton("浏览...")
+        browse_btn.clicked.connect(self._browse_model)
+        model_row.addWidget(browse_btn)
+        grid.addWidget(QLabel("模型文件路径:"), 0, 0)
+        grid.addLayout(model_row, 0, 1)
+        model_hint = QLabel("model_path | .onnx 模型文件，修改后自动重新加载")
+        model_hint.setStyleSheet("color: gray;")
+        grid.addWidget(model_hint, 0, 2)
+
+        if not allow_model_change:
+            self.model_path_edit.setEnabled(False)
+            browse_btn.setEnabled(False)
+            model_hint.setText("处理/加载进行中，暂不可修改模型路径")
+
+        self.edits: Dict[str, QLineEdit] = {'model_path': self.model_path_edit}
+
+        fields = [
+            ('nms_iou_threshold', "NMS IoU 阈值:", "0.0-1.0 | 越小越容易合并重叠检测框"),
+            ('inference_size', "推理尺寸:", "320-1280 | 建议 32 的倍数，越大小目标越准但越慢"),
+            ('batch_size', "批处理大小:", "≥1 | CPU 模式开始处理时强制为 1"),
+            ('movement_relative_threshold', "移动判定相对阈值:", ">0 | 相对目标宽高的比例，如 0.02 = 2%"),
+            ('movement_stable_seconds', "静止冷却时间(秒):", "≥0 | 静止该时长后再次移动才触发新截图"),
+            ('track_iou_threshold', "跟踪 IoU 阈值:", "0.0-1.0 | 相邻帧目标匹配的 IoU 阈值"),
+            ('track_dist_ratio', "跟踪距离容差比例:", ">0 | IoU 匹配失败时的中心点距离容差"),
+        ]
+
+        for row, (key, label, hint) in enumerate(fields, start=1):
+            edit = QLineEdit(str(current[key]))
+            self.edits[key] = edit
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(edit, row, 1)
+            hint_label = QLabel(hint)
+            hint_label.setStyleSheet("color: gray;")
+            grid.addWidget(hint_label, row, 2)
+
+        layout.addLayout(grid)
+
+        btn_layout = QHBoxLayout()
+        confirm_btn = QPushButton("确认（保存并生效）")
+        cancel_btn = QPushButton("取消")
+        confirm_btn.clicked.connect(self._on_confirm)
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addStretch(1)
+        btn_layout.addWidget(confirm_btn)
+        btn_layout.addWidget(cancel_btn)
+        layout.addLayout(btn_layout)
+
+    def _browse_model(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择模型文件", self.model_path_edit.text(),
+                                              "ONNX 模型 (*.onnx);;所有文件 (*.*)")
+        if path:
+            self.model_path_edit.setText(path)
+
+    def _on_confirm(self):
+        """校验输入，全部合法才接受；否则提示并停留在对话框"""
+        try:
+            model_path = self.edits['model_path'].text().strip()
+            if not model_path: raise ValueError("模型文件路径不能为空")
+            nms = float(self.edits['nms_iou_threshold'].text())
+            if not 0.0 <= nms <= 1.0: raise ValueError("NMS IoU 阈值必须在 0.0-1.0 之间")
+            imgsz = int(self.edits['inference_size'].text())
+            if not 320 <= imgsz <= 1280: raise ValueError("推理尺寸必须在 320-1280 之间")
+            batch = int(self.edits['batch_size'].text())
+            if batch < 1: raise ValueError("批处理大小必须 ≥1")
+            move_rel = float(self.edits['movement_relative_threshold'].text())
+            if move_rel <= 0: raise ValueError("移动判定相对阈值必须 >0")
+            stable = float(self.edits['movement_stable_seconds'].text())
+            if stable < 0: raise ValueError("静止冷却时间必须 ≥0")
+            track_iou = float(self.edits['track_iou_threshold'].text())
+            if not 0.0 <= track_iou <= 1.0: raise ValueError("跟踪 IoU 阈值必须在 0.0-1.0 之间")
+            dist_ratio = float(self.edits['track_dist_ratio'].text())
+            if dist_ratio <= 0: raise ValueError("跟踪距离容差比例必须 >0")
+        except ValueError as e:
+            QMessageBox.warning(self, "参数错误", f"请检查输入参数：\n{e}")
+            return
+
+        self._values = {
+            'model_path': model_path, 'nms_iou_threshold': nms, 'inference_size': imgsz,
+            'batch_size': batch, 'movement_relative_threshold': move_rel,
+            'movement_stable_seconds': stable, 'track_iou_threshold': track_iou,
+            'track_dist_ratio': dist_ratio
+        }
+        self.accept()
+
+    def get_values(self) -> Optional[Dict[str, Any]]:
+        return self._values
+
 # ================= 关注区域 (ROI) 多边形选择对话框 =================
 class ROIDialog(QDialog):
-    """关注区域 (ROI) 多边形选择对话框 - 用于输出端的结果过滤"""
     def __init__(self, parent, frame, crop_rect=None):
         super().__init__(parent)
         self.setWindowTitle("选择关注区域 (ROI)")
@@ -572,7 +637,6 @@ class ROIDialog(QDialog):
         canvas.fill(Qt.black)
         painter = QPainter(canvas)
         painter.drawPixmap(self.offset_x, self.offset_y, self.pixmap)
-        # 绘制检测区域（青色虚线矩形）
         if self.crop_rect is not None:
             x1, y1, x2, y2 = self.crop_rect
             lx1 = int(x1 * self.scale + self.offset_x)
@@ -647,17 +711,14 @@ class MainWindow(QMainWindow):
         self.class_names = {i: name for i, name in enumerate(COCO_CLASSES)}
         self.CHINESE_TO_ENGLISH = {v: k for k, v in COCO_CLASS_MAPPING.items()}
         self.class_checkboxes = []
-
         LOG_DIR.mkdir(exist_ok=True)
         with open(LOG_FILE_PATH, "w", encoding="utf-8") as f: pass
 
-        # ONNX 模型相关
         self.onnx_session = None
         self.onnx_input_name = None
         self.onnx_input_shape = None
         self._model_loaded = False
 
-        # 线程与状态控制
         self._preview_active = False
         self.paused = False
         self.pause_event = threading.Event()
@@ -665,16 +726,13 @@ class MainWindow(QMainWindow):
         self.file_paths = []
         self.save_folder = ""
         self.roi = None
-        self.crop_rect = None  #检测区域
+        self.crop_rect = None
         self._processing_finished_normally = False
         self._generated_screenshot_paths = []
 
-        # 线程锁
         self._stats_lock = threading.Lock()
         self._paths_lock = threading.Lock()
         self._progress_lock = threading.Lock()
-
-        # 统计数据
         self._stats = {'fps': 0.0, 'total_targets': 0, 'targets_by_class': {}}
         self._progress_current = 0
         self._progress_total = 1
@@ -682,25 +740,20 @@ class MainWindow(QMainWindow):
         self._total_files = 1
         self._model_load_triggered = False
 
-        # 队列
         self._preview_queue = queue.Queue(maxsize=10)
         self.save_queue = queue.Queue(maxsize=500)
 
-        # GPU 设备相关
         self._gpu_device_id = 0
         self._gpu_device_chosen = False
         self._gpu_devices = []
         self._test_input_name = 'images'
         self.process_thread = None
 
-        # 启动后台保存线程
         self.save_thread = threading.Thread(target=self._save_worker, daemon=True)
         self.save_thread.start()
-
         self.setup_ui()
         self.load_configuration()
 
-        # 绑定信号与槽
         self.show_gpu_dialog_signal.connect(self._show_gpu_device_dialog)
         self.log_signal.connect(self._update_log_ui)
         self.status_signal.connect(self._update_status_ui)
@@ -709,7 +762,6 @@ class MainWindow(QMainWindow):
         self.targets_signal.connect(self._update_targets_ui)
         self.buttons_signal.connect(self._update_buttons_ui)
 
-        # 定时器
         self.stats_timer = QTimer()
         self.stats_timer.timeout.connect(self.update_stats_periodically)
         self.stats_timer.start(500)
@@ -718,11 +770,9 @@ class MainWindow(QMainWindow):
         self.progress_timer = QTimer()
         self.progress_timer.timeout.connect(self._update_progress_bar)
         self.progress_timer.start(100)
-
         self.model_loaded_signal.connect(self.on_model_loaded)
         self.processing_finished_signal.connect(self.on_processing_finished)
 
-    # ========== 线程安全的 UI 槽函数 ==========
     def _update_log_ui(self, message: str):
         if hasattr(self, 'log_text') and self.log_text:
             self.log_text.append(message)
@@ -778,7 +828,6 @@ class MainWindow(QMainWindow):
         size = getattr(self, 'INFERENCE_SIZE', DEFAULT_INFERENCE_SIZE)
         self.log_message(f"正在使用统一的 INFERENCE_SIZE={size} 进行 CPU 与 GPU 速度测试...")
         test_input = np.random.randn(1, 3, size, size).astype(np.float32)
-
         cpu_times = []
         try:
             self.log_message("正在测试 CPU 推理速度...")
@@ -795,7 +844,6 @@ class MainWindow(QMainWindow):
         if cpu_times:
             avg_cpu = sum(cpu_times) / len(cpu_times)
             devices.append((-1, f"CPU (尺寸:{size}，测试耗时：{avg_cpu:.0f}ms)"))
-
         for device_id in range(2):
             test_session = None
             try:
@@ -865,7 +913,7 @@ class MainWindow(QMainWindow):
             self.log_message("程序初始化完成")
         else:
             self.update_status("模型加载失败，请检查配置或重启程序")
-            QMessageBox.critical(self, "模型加载失败", "YOLO模型加载失败，请检查：\n1. 模型文件路径是否正确\n2. onnxruntime 是否安装\n3. DirectML 依赖是否完整")
+            QMessageBox.critical(self, "模型加载失败", "YOLO26 ONNX 模型加载失败，请检查：\n1. 模型文件路径是否正确\n2. onnxruntime 是否安装\n3. DirectML 依赖是否完整")
             self.buttons_signal.emit(False, False, False)
 
     def setup_ui(self):
@@ -910,7 +958,7 @@ class MainWindow(QMainWindow):
         scroll_content = QWidget()
         grid_layout = QGridLayout(scroll_content)
         self.class_checkboxes = []
-        default_selected = {'bicycle', 'car', 'motorcycle', 'bus', 'truck'}
+        default_selected = {'person', 'bicycle', 'car', 'motorcycle', 'bus', 'truck'}
         for i, (idx, name) in enumerate(self.class_names.items()):
             display = COCO_CLASS_MAPPING.get(name, name)
             cb = QCheckBox(display)
@@ -936,27 +984,45 @@ class MainWindow(QMainWindow):
         self.only_moving_var = QCheckBox("只对移动目标截图")
         self.only_moving_var.setChecked(True)
         self.annotate_var = QCheckBox("在截图中标注目标")
+        self.annotate_var.setChecked(True)
         options_layout.addWidget(self.only_moving_var, 2, 0)
         options_layout.addWidget(self.annotate_var, 2, 1)
 
-        # ① 检测区域（矩形裁剪）
+        # ===== 检测区域（矩形裁剪）- 输入端放大 =====
         crop_layout = QHBoxLayout()
         self.crop_button = QPushButton("设置检测区域")
+        self.crop_button.setToolTip("裁剪画面局部送入模型，提升小目标检测率\n"
+                                   "⚠️ 检测区域必须大于待检测目标")
         self.crop_button.clicked.connect(self.select_crop_rect)
         self.crop_label = QLabel("未设置(全图检测)")
         self.crop_label.setStyleSheet("color: gray;")
         crop_layout.addWidget(self.crop_button)
         crop_layout.addWidget(self.crop_label)
+        crop_layout.addStretch(1)
         options_layout.addLayout(crop_layout, 3, 0)
 
-        # ② 关注区域 ROI（多边形）
+
+        # ===== 更多设置（set.ini） =====
+        settings_layout = QHBoxLayout()
+        self.more_settings_button = QPushButton("更多参数设置")
+        self.more_settings_button.setToolTip("修改 set.ini 高级参数（模型路径、NMS、推理尺寸、批大小、移动/跟踪阈值）\n"
+                                             "确认保存后立即生效，无需重启程序")
+        self.more_settings_button.clicked.connect(self.open_settings_dialog)
+        settings_layout.addWidget(self.more_settings_button)
+        settings_layout.addStretch(1)
+        options_layout.addLayout(settings_layout, 3, 1)
+
+        # ===== 关注区域 ROI（多边形）- 输出端过滤 =====
         roi_layout = QHBoxLayout()
         self.roi_button = QPushButton("选取关注区域")
+        self.roi_button.setToolTip("只保留中心点在 ROI 多边形内的检测结果\n"
+                                  "用于排除边缘干扰、不规则区域过滤")
         self.roi_button.clicked.connect(self.select_roi)
         self.roi_label = QLabel("未选取关注区域")
         self.roi_label.setStyleSheet("color: gray;")
         roi_layout.addWidget(self.roi_button)
         roi_layout.addWidget(self.roi_label)
+        roi_layout.addStretch(1)
         options_layout.addLayout(roi_layout, 4, 0)
 
         preview_layout = QHBoxLayout()
@@ -966,7 +1032,12 @@ class MainWindow(QMainWindow):
         self.preview_status.setStyleSheet("color: gray;")
         preview_layout.addWidget(self.preview_button)
         preview_layout.addWidget(self.preview_status)
+        preview_layout.addStretch(1)
         options_layout.addLayout(preview_layout, 4, 1)
+
+        # 统一按钮宽度，保证两列按钮左右边缘对齐
+        for btn in (self.crop_button, self.roi_button, self.more_settings_button, self.preview_button):
+            btn.setMinimumWidth(120)
 
         options_group.setLayout(options_layout)
         left_layout.addWidget(options_group)
@@ -1021,10 +1092,10 @@ class MainWindow(QMainWindow):
         self.preview_label.setStyleSheet("background-color: black; color: white;")
         preview_layout_widget.addWidget(self.preview_label)
         right_layout.addWidget(preview_group, stretch=1)
+
         main_layout.addWidget(left_widget, 1)
         main_layout.addWidget(right_widget, 2)
 
-    # ========== 公共方法 ==========
     def log_message(self, message: str):
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         formatted = f"[{timestamp}] {message}"
@@ -1096,7 +1167,6 @@ class MainWindow(QMainWindow):
         else:
             config.read(CONFIG_PATH, encoding='utf-8')
 
-        # 读取配置项并做边界校验（fallback 全部使用 DEFAULT_* 常量）
         self.MODEL_PATH = config.get('Settings', 'model_path', fallback=DEFAULT_MODEL_PATH)
         try: self.NMS_IOU_THRESHOLD = max(0.0, min(1.0, float(config.get('Settings', 'nms_iou_threshold', fallback=str(DEFAULT_NMS_IOU_THRESHOLD)))))
         except ValueError: self.NMS_IOU_THRESHOLD = DEFAULT_NMS_IOU_THRESHOLD
@@ -1112,7 +1182,6 @@ class MainWindow(QMainWindow):
         except ValueError: self.MOVEMENT_RELATIVE_THRESHOLD = DEFAULT_MOVEMENT_RELATIVE_THRESHOLD
         try: self.MOVEMENT_STABLE_SECONDS = float(config.get('Settings', 'movement_stable_seconds', fallback=str(DEFAULT_MOVEMENT_STABLE_SECONDS)))
         except ValueError: self.MOVEMENT_STABLE_SECONDS = DEFAULT_MOVEMENT_STABLE_SECONDS
-
         self.log_message(f"配置文件读取成功：推理分辨率={self.INFERENCE_SIZE}, 批量大小={self.BATCH_SIZE}, NMS_IoU={self.NMS_IOU_THRESHOLD}")
         return True
 
@@ -1234,13 +1303,11 @@ class MainWindow(QMainWindow):
                 frame, frame_idx, annotate_info = item
                 if frame is not None:
                     frame_copy = frame.copy()
-                    # 绘制检测区域（青色矩形）
                     if self.crop_rect is not None:
                         x1, y1, x2, y2 = self.crop_rect
                         cv2.rectangle(frame_copy, (x1, y1), (x2, y2), (255, 255, 0), 2)
                         cv2.putText(frame_copy, "Detection Zone", (x1, y1 - 8),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
-                    # 绘制关注区域 ROI（绿色多边形）
                     if self.roi is not None:
                         cv2.polylines(frame_copy, [self.roi], isClosed=True, color=(0, 255, 0), thickness=2)
                     for (x1, y1, x2, y2, class_display, score, is_saved) in annotate_info:
@@ -1251,7 +1318,7 @@ class MainWindow(QMainWindow):
                         (text_w, text_h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
                         text_x, text_y = x1, (y1 - 10 if y1 - 10 > 0 else y1 + text_h + 10)
                         bg_color = (0, 0, 255) if is_saved else (100, 100, 100)
-                        cv2.rectangle(frame_copy, (text_x, text_y - text_h - 2), (text_x + text_w + 2, text_y + 2), bg_color, -1)
+                        cv2.rectangle(frame_copy, (text_x, text_y - text_h - 2), (text_x + text_w + 2), bg_color, -1)
                         cv2.putText(frame_copy, text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
                     qimg = cv2_to_qimage(frame_copy)
                     pixmap = QPixmap.fromImage(qimg)
@@ -1310,7 +1377,7 @@ class MainWindow(QMainWindow):
             self.log_message("错误：无法读取视频有效首帧")
             return
         self.log_message(f"ROI 首帧读取成功（后端: {backend}）")
-        dialog = ROIDialog(self, frame, crop_rect=self.crop_rect)  # 传入 crop_rect
+        dialog = ROIDialog(self, frame, crop_rect=self.crop_rect)
         if dialog.exec():
             roi = dialog.get_roi()
             if roi is not None and len(roi) >= 3:
@@ -1340,6 +1407,58 @@ class MainWindow(QMainWindow):
         except: pass
         self.roi_button.clicked.connect(self.select_roi)
         self.log_message("已取消关注区域")
+
+    # ===================== 更多参数设置对话框 =====================
+    def open_settings_dialog(self):
+        """打开 set.ini 参数修改对话框：确认则写入文件并热加载生效，取消则保持原参数"""
+        current = {
+            'model_path': self.MODEL_PATH,
+            'nms_iou_threshold': self.NMS_IOU_THRESHOLD,
+            'inference_size': self.INFERENCE_SIZE,
+            'batch_size': self.BATCH_SIZE,
+            'movement_relative_threshold': self.MOVEMENT_RELATIVE_THRESHOLD,
+            'movement_stable_seconds': self.MOVEMENT_STABLE_SECONDS,
+            'track_iou_threshold': self.TRACK_IOU_THRESHOLD,
+            'track_dist_ratio': self.TRACK_DIST_RATIO,
+        }
+        
+        # 处理/模型加载进行中（开始按钮被禁用）时不允许改模型路径
+        allow_model_change = self.start_button.isEnabled()
+        dialog = SettingsDialog(self, current, allow_model_change=allow_model_change)
+        
+        if not dialog.exec():
+            self.log_message("已取消更多设置，参数保持不变")
+            return
+            
+        values = dialog.get_values()
+        if values is None: return
+            
+        old_model_path = self.MODEL_PATH
+        old_inference_size = self.INFERENCE_SIZE
+        
+        config = configparser.ConfigParser()
+        if os.path.exists(CONFIG_PATH):
+            try: config.read(CONFIG_PATH, encoding='utf-8')
+            except Exception: pass
+            
+        if not config.has_section('Settings'): config.add_section('Settings')
+        for key, value in values.items(): config.set('Settings', key, str(value))
+        
+        try:
+            with open(CONFIG_PATH, 'w', encoding='utf-8') as f: config.write(f)
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"无法保存配置文件：\n{e}")
+            return
+            
+        # 重新读入运行参数，立即生效
+        self.load_configuration()
+        self.log_message("set.ini 已保存，参数立即生效（无需重启程序）")
+        
+        # ONNX 模型对输入尺寸敏感，如果模型路径或推理尺寸改变，需要重新加载模型
+        if self.MODEL_PATH != old_model_path or self.INFERENCE_SIZE != old_inference_size:
+            self._model_loaded = False
+            self.log_message("模型路径或推理尺寸已变更，正在重新加载模型...")
+            self.start_model_loading()
 
     # ===================== 核心跟踪与状态判断逻辑 =====================
     def _box_iou_simple(self, box1, box2) -> float:
@@ -1513,7 +1632,6 @@ class MainWindow(QMainWindow):
                 self._progress_total = video_info['total_frames'] if video_info['total_frames'] > 0 else 1
                 prev_tracks = {}
                 frame_queue = queue.Queue(maxsize=10)
-
                 def read_frames():
                     frame_idx = 0; preheat_done = False; used_backend = None
                     try:
@@ -1521,24 +1639,6 @@ class MainWindow(QMainWindow):
                             try:
                                 self.log_message(f"[ReadThread] 启动 PyAV 解码: {os.path.basename(file_path)}")
                                 container = av.open(file_path); stream = container.streams.video[0]
-                                try:
-                                    fmt_name = getattr(container.format, 'name', 'Unknown')
-                                    duration_us = getattr(container, 'duration', 0) or 0
-                                    duration_sec = duration_us / 1000000.0
-                                    duration_str = f"{int(duration_sec // 60)}m {int(duration_sec % 60)}s" if duration_sec > 0 else "Unknown"
-                                    codec_name = stream.codec_context.name if stream.codec_context else "Unknown"
-                                    width = stream.codec_context.width if stream.codec_context else 0
-                                    height = stream.codec_context.height if stream.codec_context else 0
-                                    resolution = f"{width}x{height}" if width and height else "Unknown"
-                                    fps_meta = float(stream.average_rate) if stream.average_rate else (float(stream.guessed_rate) if stream.guessed_rate else 0.0)
-                                    total_frames_meta = stream.frames if stream.frames else 0
-                                    if total_frames_meta <= 0 and duration_sec > 0: total_frames_meta = int(duration_sec * fps_meta)
-                                    total_frames_str = f"{total_frames_meta}" if total_frames_meta > 0 else "未知(动态解码)"
-                                    video_info_str = (f"格式: {fmt_name} | 时长: {duration_str} | 编码: {codec_name} | "
-                                                    f"分辨率: {resolution} | 帧率: {fps_meta:.2f} fps | 总帧数: {total_frames_str}")
-                                    self.log_message(f"[ReadThread] 视频信息 -> {video_info_str}")
-                                except Exception as info_err:
-                                    self.log_message(f"[ReadThread] 获取视频元信息失败: {info_err}")
                                 stream.thread_type = get_thread_type(stream)
                                 is_hevc = False
                                 try:
@@ -1588,10 +1688,8 @@ class MainWindow(QMainWindow):
                     finally:
                         try: frame_queue.put(None, timeout=2)
                         except queue.Full: pass
-
                 reader_thread = threading.Thread(target=read_frames, daemon=True)
                 reader_thread.start()
-
                 batch_frames = []
                 batch_frame_counts = []
                 while True:
@@ -1640,13 +1738,7 @@ class MainWindow(QMainWindow):
     def _run_batch_inference_onnx(self, batch_frames, batch_frame_counts, selected_classes,
                                   only_moving, annotate_objects, confidence_threshold,
                                   save_folder, file_path, prev_tracks, video_fps, skip_frames):
-        """
-        执行单批次推理，并进行后处理、跟踪匹配、状态机截图判断
-        支持 V3.1 的 crop_rect 检测区域裁剪功能
-        """
         input_size = self.INFERENCE_SIZE
-
-        # 检测区域裁剪（输入端局部放大）
         frames_to_preprocess = []
         for frame in batch_frames:
             if self.crop_rect:
@@ -1657,7 +1749,6 @@ class MainWindow(QMainWindow):
                 if cx2 > cx1 and cy2 > cy1:
                     frame = frame[cy1:cy2, cx1:cx2]
             frames_to_preprocess.append(frame)
-
         batch_4d, scales, dws, dhs = preprocess_batch(frames_to_preprocess, input_size)
         start_time = time.time()
         output = None
@@ -1671,19 +1762,13 @@ class MainWindow(QMainWindow):
         with self._stats_lock:
             self._stats['fps'] = len(batch_frames) / (inference_time + 1e-6)
             self.fps_signal.emit(self._stats['fps'])
-
-        # 一次性对整个 Batch 进行自适应后处理，保留 batch_size>1 的加速
         img_shapes = [f.shape[:2] for f in frames_to_preprocess]
         batch_detections = postprocess_yolo26_batch(
             output[0], img_shapes, input_size, scales, dws, dhs,
             conf_thres=confidence_threshold, iou_thres=self.NMS_IOU_THRESHOLD
         )
-
-        # 遍历 Batch 中的每一帧进行后续逻辑处理
         for i, (orig_frame, frame_count) in enumerate(zip(batch_frames, batch_frame_counts)):
-            detections = batch_detections[i]  # 取出当前帧的检测结果
-
-            # 坐标还原（把裁剪偏移加回去）
+            detections = batch_detections[i]
             if self.crop_rect and detections:
                 cx1, cy1, _, _ = self.crop_rect
                 for det in detections:
@@ -1691,8 +1776,6 @@ class MainWindow(QMainWindow):
                     det['y1'] += cy1
                     det['x2'] += cx1
                     det['y2'] += cy1
-
-            # 1. 基础过滤 (类别、ROI)
             filtered_dets = []
             for det in detections:
                 class_name = det['class_name']
@@ -1710,12 +1793,8 @@ class MainWindow(QMainWindow):
                         self._preview_queue.put_nowait((orig_frame.copy(), frame_count, []))
                     except queue.Full: pass
                 continue
-
-            # 2. 目标跟踪匹配
             current_boxes = [(det['x1'], det['y1'], det['x2'], det['y2']) for det in filtered_dets]
             matched_results = self._match_tracks(current_boxes, prev_tracks, frame_count, video_fps, skip_frames)
-
-            # 3. 状态机判断：是否应该触发截图
             for idx, (box, track_id, is_new) in enumerate(matched_results):
                 det = filtered_dets[idx]
                 x1, y1, x2, y2 = box
@@ -1764,8 +1843,6 @@ class MainWindow(QMainWindow):
                 preview_annotate_info.append((x1, y1, x2, y2, class_display, float(score), should_save))
                 if should_save:
                     targets_to_save.append((x1, y1, x2, y2, class_display, score))
-
-            # 4. 截图入队
             if targets_to_save:
                 video_name = Path(file_path).stem
                 for x1, y1, x2, y2, class_display, score in targets_to_save:
@@ -1796,8 +1873,6 @@ class MainWindow(QMainWindow):
                             self._generated_screenshot_paths.append(os.path.abspath(save_path))
                     except queue.Full:
                         self.log_message(f"[警告] 保存队列已满，丢弃截图: {filename}")
-
-            # 5. 推送到预览队列
             if self._preview_active:
                 try:
                     if self._preview_queue.full(): self._preview_queue.get_nowait()
